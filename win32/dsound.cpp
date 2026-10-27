@@ -396,6 +396,51 @@ W32(ListenerSetOrientation) {
     b->top = vec_args(a + 4);
     return 0;
 }
+W32(B3dGetVelocity) {
+    std::lock_guard<std::mutex> l(g_m);
+    put_vec(a[1], buf(a[0])->velocity);
+    return 0;
+}
+W32(B3dGetMinDistance) {
+    std::lock_guard<std::mutex> l(g_m);
+    std::memcpy(ptr(a[1]), &buf(a[0])->min_dist, 4);
+    return 0;
+}
+W32(B3dGetMaxDistance) {
+    std::lock_guard<std::mutex> l(g_m);
+    std::memcpy(ptr(a[1]), &buf(a[0])->max_dist, 4);
+    return 0;
+}
+W32(B3dGetMode) {
+    std::lock_guard<std::mutex> l(g_m);
+    wr32(a[1], buf(a[0])->mode);
+    return 0;
+}
+W32(B3dGetConeAngles) {
+    wr32(a[1], 360);
+    wr32(a[2], 360);
+    return 0;
+}
+W32(B3dGetConeOrientation) {
+    put_vec(a[1], Vec3{0, 0, 1});
+    return 0;
+}
+W32(B3dGetConeOutsideVolume) {
+    wr32(a[1], 0);
+    return 0;
+}
+W32(ListenerGetOrientation) {
+    std::lock_guard<std::mutex> l(g_m);
+    put_vec(a[1], buf(a[0])->front);
+    put_vec(a[2], buf(a[0])->top);
+    return 0;
+}
+W32(GetUnitFactor) {
+    float one = 1.0f;
+    std::memcpy(ptr(a[1]), &one, 4);
+    return 0;
+}
+W32(Ignore1) { return 0; }
 W32(Ignore2) { return 0; }
 W32(Ignore3) { return 0; }
 W32(Ignore4) { return 0; }
@@ -521,14 +566,14 @@ void build_vtables() {
                           {"AddRef", com_addref, 1},
                           {"Release", com_release, 1},
                           {"GetAllParameters", nullptr, 2},
-                          {"GetConeAngles", nullptr, 3},
-                          {"GetConeOrientation", nullptr, 2},
-                          {"GetConeOutsideVolume", nullptr, 2},
-                          {"GetMaxDistance", nullptr, 2},
-                          {"GetMinDistance", nullptr, 2},
-                          {"GetMode", nullptr, 2},
+                          {"GetConeAngles", B3dGetConeAngles, 3},
+                          {"GetConeOrientation", B3dGetConeOrientation, 2},
+                          {"GetConeOutsideVolume", B3dGetConeOutsideVolume, 2},
+                          {"GetMaxDistance", B3dGetMaxDistance, 2},
+                          {"GetMinDistance", B3dGetMinDistance, 2},
+                          {"GetMode", B3dGetMode, 2},
                           {"GetPosition", B3dGetPosition, 2},
-                          {"GetVelocity", nullptr, 2},
+                          {"GetVelocity", B3dGetVelocity, 2},
                           {"SetAllParameters", Ignore3, 3},
                           {"SetConeAngles", Ignore4, 4},
                           {"SetConeOrientation", Ignore5, 5},
@@ -544,12 +589,12 @@ void build_vtables() {
                                 {"AddRef", com_addref, 1},
                                 {"Release", com_release, 1},
                                 {"GetAllParameters", nullptr, 2},
-                                {"GetDistanceFactor", nullptr, 2},
-                                {"GetDopplerFactor", nullptr, 2},
-                                {"GetOrientation", nullptr, 3},
+                                {"GetDistanceFactor", GetUnitFactor, 2},
+                                {"GetDopplerFactor", GetUnitFactor, 2},
+                                {"GetOrientation", ListenerGetOrientation, 3},
                                 {"GetPosition", B3dGetPosition, 2},
-                                {"GetRolloffFactor", nullptr, 2},
-                                {"GetVelocity", nullptr, 2},
+                                {"GetRolloffFactor", GetUnitFactor, 2},
+                                {"GetVelocity", B3dGetVelocity, 2},
                                 {"SetAllParameters", Ignore3, 3},
                                 {"SetDistanceFactor", Ignore3, 3},
                                 {"SetDopplerFactor", Ignore3, 3},
@@ -557,14 +602,18 @@ void build_vtables() {
                                 {"SetPosition", B3dSetPosition, 5},
                                 {"SetRolloffFactor", Ignore3, 3},
                                 {"SetVelocity", B3dSetVelocity, 5},
-                                {"CommitDeferredSettings", nullptr, 1}},
+                                {"CommitDeferredSettings", Ignore1, 1}},
                                18);
 }
 
-W32(DirectSoundCreate8) {
+uint32_t new_device() {
     build_vtables();
     start_mixer();
-    wr32(a[1], com_new(g_ds_vt, 0));
+    return com_new(g_ds_vt, 0);
+}
+
+W32(DirectSoundCreate8) {
+    wr32(a[1], new_device());
     log("DirectSoundCreate8");
     return 0;
 }
@@ -579,5 +628,7 @@ const HleDef kDefs[] = {
 } // namespace
 
 void register_dsound() { hle_register(kDefs, sizeof(kDefs) / sizeof(kDefs[0])); }
+
+uint32_t dsound_create() { return new_device(); }
 
 } // namespace w32

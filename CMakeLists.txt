@@ -55,8 +55,13 @@ add_library(runtime STATIC
   win32/ddraw.cpp
   win32/dsound.cpp
   win32/dinput8.cpp
+  win32/d3d9.cpp
+  win32/dshow.cpp
 )
 target_include_directories(runtime PUBLIC runtime win32)
+# The d3d9 bridge compiles against DXVK's native Windows headers; the library itself is loaded at runtime.
+set_source_files_properties(win32/d3d9.cpp PROPERTIES INCLUDE_DIRECTORIES
+  "${CMAKE_SOURCE_DIR}/third_party/dxvk/include/native/directx;${CMAKE_SOURCE_DIR}/third_party/dxvk/include/native/windows")
 target_compile_options(runtime PRIVATE -Wall -Wextra)
 target_link_libraries(runtime PUBLIC recomp_core PkgConfig::UNICORN SDL3::SDL3)
 

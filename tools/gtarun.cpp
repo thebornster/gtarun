@@ -7,6 +7,9 @@
 #include "vfs.h"
 #include "win32.h"
 
+#include <mach-o/dyld.h>
+#include <unistd.h>
+
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -31,7 +34,20 @@ static int usage() {
     return 2;
 }
 
+// DXVK opens libvulkan and libSDL3 by bare name, which dyld resolves only through the fallback path it
+// reads at launch, so set it and start over once.
+static void ensure_library_path(char **argv) {
+    if (getenv("DYLD_FALLBACK_LIBRARY_PATH"))
+        return;
+    setenv("DYLD_FALLBACK_LIBRARY_PATH", "/opt/homebrew/lib:/usr/local/lib:/usr/lib", 1);
+    char self[4096];
+    uint32_t n = sizeof(self);
+    if (_NSGetExecutablePath(self, &n) == 0)
+        execv(self, argv);
+}
+
 int main(int argc, char **argv) {
+    ensure_library_path(argv);
     std::string exe;
     bool stats = false, cache = true;
     for (int i = 1; i < argc; i++) {
@@ -68,6 +84,7 @@ int main(int argc, char **argv) {
     w32::register_ddraw();
     w32::register_dsound();
     w32::register_dinput8();
+    w32::register_d3d9();
     w32::vfs_init(dir, (fs::path(dir).parent_path() / "drive_c").string());
     set_search_dirs({dir});
 

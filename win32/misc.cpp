@@ -125,10 +125,18 @@ W32(DeleteObject) { return 1; }
 W32(CoInitialize) { return 0; }
 W32(CoUninitialize) { return 0; }
 W32(CoCreateInstance) {
-    log("CoCreateInstance (class not registered)");
-    if (a[4])
+    static const uint8_t kDirectSound8[16] = {0x3F, 0xCC, 0x01, 0x39, 0xB5, 0x84, 0xA4, 0x4F,
+                                              0xBA, 0x35, 0xAA, 0x81, 0x72, 0xB8, 0xA0, 0x9B};
+    if (std::memcmp(ptr(a[0]), kDirectSound8, 16) == 0) {
+        wr32(a[4], dsound_create());
+        log("CoCreateInstance DirectSound8");
+        return 0;
+    }
+    uint32_t r = dshow_create(c, a[0], a[3], a[4]);
+    log("CoCreateInstance %08x -> %08x", rd32(a[0]), r);
+    if (r && a[4])
         wr32(a[4], 0);
-    return 0x80040154; // REGDB_E_CLASSNOTREG
+    return r;
 }
 
 // --- ws2_32: networking is not provided -------------------------------------------------------------

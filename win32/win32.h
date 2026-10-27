@@ -48,8 +48,17 @@ void register_misc();
 void register_ddraw();
 void register_dsound();
 void register_dinput8();
+void register_d3d9();
+// IDirectSound8 for CoCreateInstance(CLSID_DirectSound8).
+uint32_t dsound_create();
+// CoCreateInstance for the DirectShow filter graph; REGDB_E_CLASSNOTREG for other classes.
+uint32_t dshow_create(Ctx &c, uint32_t clsid, uint32_t iid, uint32_t out);
 
 // Host SDL_Window behind a guest window handle, or nullptr.
 void *sdl_window(uint32_t hwnd);
+// Queues a message for a guest window, like PostMessage.
+void post_message(uint32_t hwnd, uint32_t msg, uint32_t wparam, uint32_t lparam);
+// Sets a guest window's client size.
+void window_resize(uint32_t hwnd, int w, int h);
 
 } // namespace w32

@@ -240,8 +240,13 @@ void translate(const SDL_Event &e) {
     case SDL_EVENT_WINDOW_FOCUS_LOST: {
         bool on = e.type == SDL_EVENT_WINDOW_FOCUS_GAINED;
         uint32_t h = hwnd_of(e.window.windowID);
+        log("focus %s %08x", on ? "gained" : "lost", h);
         if (!on)
             release_all_keys();
+        // GTARUN_BACKGROUND keeps the game running unfocused; it pauses itself on WM_ACTIVATEAPP(0).
+        static bool background = getenv("GTARUN_BACKGROUND") != nullptr;
+        if (!on && background)
+            break;
         post(h, WM_ACTIVATEAPP, on, 0);
         post(h, WM_ACTIVATE, on, 0);
         post(h, on ? WM_SETFOCUS : WM_KILLFOCUS, 0, 0);
@@ -360,16 +365,30 @@ W32(DefWindowProcA) {
     return 0;
 }
 
+uint32_t send(Ctx &c, uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp);
+
+// Showing a window activates it on Windows, which the game relies on to start running frames.
 W32(ShowWindow) {
-    std::lock_guard<std::mutex> l(g_m);
-    Window *w = window(a[0]);
-    if (!w || !w->sdl)
-        return 0;
-    bool was = !(SDL_GetWindowFlags(w->sdl) & SDL_WINDOW_HIDDEN);
-    if (a[1] == 0)
-        SDL_HideWindow(w->sdl);
-    else
+    bool was;
+    {
+        std::lock_guard<std::mutex> l(g_m);
+        Window *w = window(a[0]);
+        if (!w || !w->sdl)
+            return 0;
+        was = !(SDL_GetWindowFlags(w->sdl) & SDL_WINDOW_HIDDEN);
+        if (a[1] == 0) {
+            SDL_HideWindow(w->sdl);
+            return was;
+        }
         SDL_ShowWindow(w->sdl);
+        SDL_RaiseWindow(w->sdl);
+    }
+    log("ShowWindow %08x %u", a[0], a[1]);
+    if (!was && a[1] != 7 && a[1] != 8 && a[1] != 4) { // not SW_SHOWMINNOACTIVE/SHOWNA/SHOWNOACTIVATE
+        send(c, a[0], WM_ACTIVATEAPP, 1, 0);
+        send(c, a[0], WM_ACTIVATE, 1, 0);
+        send(c, a[0], WM_SETFOCUS, 0, 0);
+    }
     return was;
 }
 
@@ -432,7 +451,28 @@ void put_rect(uint32_t p, int l, int t, int r, int b) {
     wr32(p + 12, uint32_t(b));
 }
 
+constexpr uint32_t kDesktop = 0x00010000;
+
+void desktop_size(int *w, int *h) {
+    *w = 1920;
+    *h = 1080;
+    if (!g_sdl)
+        return;
+    if (const SDL_DisplayMode *m = SDL_GetDesktopDisplayMode(SDL_GetPrimaryDisplay())) {
+        *w = m->w;
+        *h = m->h;
+    }
+}
+
+W32(GetDesktopWindow) { return kDesktop; }
+
 W32(GetClientRect) {
+    if (a[0] == kDesktop) {
+        int w, h;
+        desktop_size(&w, &h);
+        put_rect(a[1], 0, 0, w, h);
+        return 1;
+    }
     std::lock_guard<std::mutex> l(g_m);
     Window *w = window(a[0]);
     put_rect(a[1], 0, 0, w ? w->w : 640, w ? w->h : 480);
@@ -440,6 +480,8 @@ W32(GetClientRect) {
 }
 
 W32(GetWindowRect) {
+    if (a[0] == kDesktop)
+        return GetClientRect(c, a);
     std::lock_guard<std::mutex> l(g_m);
     Window *w = window(a[0]);
     if (w)
@@ -647,7 +689,7 @@ const HleDef kDefs[] = {
     D(RegisterClassA, 1), D(CreateWindowExA, 12), D(DefWindowProcA, 4), D(DestroyWindow, 1), D(ShowWindow, 2),
     D(UpdateWindow, 1), D(SetWindowTextA, 2), D(IsIconic, 1), D(GetMenu, 1), D(SetForegroundWindow, 1),
     D(SetFocus, 1), D(FindWindowA, 2), D(GetWindowLongA, 2), D(SetWindowLongA, 3), D(GetClientRect, 2),
-    D(GetWindowRect, 2), D(SetWindowPos, 7), D(GetWindowPlacement, 2), D(AdjustWindowRect, 3),
+    D(GetWindowRect, 2), D(GetDesktopWindow, 0), D(SetWindowPos, 7), D(GetWindowPlacement, 2), D(AdjustWindowRect, 3),
     D(AdjustWindowRectEx, 4), D(ClientToScreen, 2), D(PeekMessageA, 5), D(TranslateMessage, 1),
     D(DispatchMessageA, 1), D(SendMessageA, 4), D(PostMessageA, 4), D(GetMessageA, 4), D(PostQuitMessage, 1), D(SetTimer, 4), D(LoadIconA, 2),
     D(LoadCursorA, 2), D(SetCursor, 1), D(ShowCursor, 1), D(SetCursorPos, 2), D(ClipCursor, 1), D(SetCapture, 1),
@@ -659,6 +701,19 @@ const HleDef kDefs[] = {
 } // namespace
 
 void register_user32() { hle_register(kDefs, sizeof(kDefs) / sizeof(kDefs[0])); }
+
+void post_message(uint32_t hwnd, uint32_t msg, uint32_t wparam, uint32_t lparam) { post(hwnd, msg, wparam, lparam); }
+
+void window_resize(uint32_t hwnd, int w, int h) {
+    std::lock_guard<std::mutex> l(g_m);
+    Window *win = window(hwnd);
+    if (!win || w <= 0 || h <= 0)
+        return;
+    win->w = w;
+    win->h = h;
+    if (win->sdl)
+        SDL_SetWindowSize(win->sdl, w, h);
+}
 
 void *sdl_window(uint32_t hwnd) {
     std::lock_guard<std::mutex> l(g_m);

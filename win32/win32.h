@@ -49,4 +49,7 @@ void register_ddraw();
 void register_dsound();
 void register_dinput8();
 
+// Host SDL_Window behind a guest window handle, or nullptr.
+void *sdl_window(uint32_t hwnd);
+
 } // namespace w32

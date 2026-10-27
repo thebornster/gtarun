@@ -9,10 +9,12 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE RelWithDebInfo)
 endif()
 
-list(APPEND CMAKE_PREFIX_PATH /opt/homebrew/opt/llvm /opt/homebrew/opt/zydis /opt/homebrew/opt/zycore-c)
+list(APPEND CMAKE_PREFIX_PATH /opt/homebrew/opt/llvm /opt/homebrew/opt/zydis /opt/homebrew/opt/zycore-c
+  /opt/homebrew/opt/sdl3)
 find_package(LLVM REQUIRED CONFIG)
 find_package(zycore REQUIRED CONFIG)
 find_package(zydis REQUIRED CONFIG)
+find_package(SDL3 REQUIRED CONFIG)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(UNICORN REQUIRED IMPORTED_TARGET unicorn)
 
@@ -56,7 +58,7 @@ add_library(runtime STATIC
 )
 target_include_directories(runtime PUBLIC runtime win32)
 target_compile_options(runtime PRIVATE -Wall -Wextra)
-target_link_libraries(runtime PUBLIC recomp_core PkgConfig::UNICORN)
+target_link_libraries(runtime PUBLIC recomp_core PkgConfig::UNICORN SDL3::SDL3)
 
 add_executable(gtarun tools/gtarun.cpp)
 target_compile_options(gtarun PRIVATE -Wall -Wextra)

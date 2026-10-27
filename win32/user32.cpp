@@ -629,6 +629,19 @@ W32(GetAsyncKeyState) { return g_vk[a[0] & 0xFF] ? 0x8000 : 0; }
 W32(GetKeyboardLayout) { return 0x04090409; }
 // MAPVK_VK_TO_VSC (0) and MAPVK_VSC_TO_VK (1) over the keys the window layer produces.
 W32(MapVirtualKeyA) {
+    if (a[1] == 2) { // MAPVK_VK_TO_CHAR, US layout; the game translates every non-special key with it
+        uint32_t vk = a[0];
+        if ((vk >= '0' && vk <= '9') || (vk >= 'A' && vk <= 'Z'))
+            return vk;
+        static const std::pair<uint8_t, char> chars[] = {
+            {0x08, '\b'}, {0x09, '\t'}, {0x0D, '\r'}, {0x1B, 0x1B}, {0x20, ' '},  {0x6A, '*'}, {0x6B, '+'},
+            {0x6D, '-'},  {0x6E, '.'},  {0x6F, '/'},  {0xBA, ';'},  {0xBB, '='},  {0xBC, ','}, {0xBD, '-'},
+            {0xBE, '.'},  {0xBF, '/'},  {0xC0, '`'},  {0xDB, '['},  {0xDC, '\\'}, {0xDD, ']'}, {0xDE, '\''}};
+        for (auto [v, c] : chars)
+            if (v == vk)
+                return uint32_t(uint8_t(c));
+        return 0;
+    }
     for (int sc = 0; sc < SDL_SCANCODE_COUNT; sc++) {
         KeyMap k = key_map(SDL_Scancode(sc));
         if (!k.dik)

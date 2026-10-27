@@ -67,6 +67,16 @@ std::unique_ptr<TargetMachine> g_tm_fast, g_tm_full;
 std::shared_mutex g_cache_lock;
 std::mutex g_compile_lock;
 std::unordered_map<uint32_t, Entry> g_cache; // null fn with tier 0: interpret
+
+// Per-thread direct-mapped front for g_cache, so running a known block takes no lock. Entries are never
+// erased and unordered_map nodes do not move, so the pointers stay valid.
+struct Slot {
+    uint32_t eip;
+    Entry *e;
+};
+constexpr uint32_t kSlots = 1 << 13;
+thread_local Slot t_slots[kSlots];
+Slot &slot(uint32_t eip) { return t_slots[(eip ^ (eip >> 13)) & (kSlots - 1)]; }
 std::atomic<uint32_t> g_next_id{1};
 JitStats g_stats;
 
@@ -392,12 +402,14 @@ void jit_open_cache(const std::string &path) {
 }
 
 GuestFn jit_block(uint32_t eip) {
-    Entry *e = nullptr;
-    {
+    Slot &sl = slot(eip);
+    Entry *e = sl.eip == eip ? sl.e : nullptr;
+    if (!e) {
         std::shared_lock<std::shared_mutex> l(g_cache_lock);
         auto it = g_cache.find(eip);
         if (it != g_cache.end())
-            e = &it->second;
+            e = sl.e = &it->second;
+        sl.eip = e ? eip : 0;
     }
     if (e) {
         if (e->tier.load(std::memory_order_relaxed) == 1 &&
@@ -427,6 +439,7 @@ GuestFn jit_block(uint32_t eip) {
     n.fn.store(fn, std::memory_order_release);
     n.tier = tier;
     n.len = len;
+    sl = {eip, &n};
     return fn;
 }
 

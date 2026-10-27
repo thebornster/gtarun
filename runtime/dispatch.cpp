@@ -30,7 +30,21 @@ namespace {
 thread_local int t_raised = -1;
 thread_local uint32_t t_block = 0;
 thread_local const Ctx *t_ctx;
-std::atomic<uint64_t> g_blocks, g_interp, g_hle;
+// Per-thread step counters: each has one writer, so counting needs no atomic read-modify-write.
+struct alignas(64) Counters {
+    std::atomic<uint64_t> blocks{0}, interp{0}, hle{0};
+};
+constexpr int kMaxCounters = 64;
+Counters g_counters[kMaxCounters];
+std::atomic<int> g_ncounters{0};
+thread_local Counters *t_counters;
+
+void bump(std::atomic<uint64_t> Counters::*field) {
+    if (!t_counters)
+        t_counters = &g_counters[std::min(g_ncounters++, kMaxCounters - 1)];
+    auto &v = t_counters->*field;
+    v.store(v.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+}
 
 [[noreturn]] void guest_fault(const Ctx &c, int vec) {
     Module *m = module_at(c.eip);
@@ -159,7 +173,7 @@ int verify_block(Ctx &c, GuestFn f) {
 // One guest step: a block, an HLE call or an interpreted instruction.
 void step(Ctx &c) {
     if (hle_is_thunk(c.eip)) {
-        g_hle++;
+        bump(&Counters::hle);
         hle_call(c);
         return;
     }
@@ -179,10 +193,10 @@ void step(Ctx &c) {
     GuestFn f = g_run.interp_only ? nullptr : jit_block(c.eip);
     int vec;
     if (f) {
-        g_blocks++;
+        bump(&Counters::blocks);
         vec = g_verify && verify_due(c.eip) ? verify_block(c, f) : run_block(c, f);
     } else {
-        g_interp++;
+        bump(&Counters::interp);
         vec = interp_step(c);
     }
     if (vec >= 0)
@@ -262,6 +276,14 @@ uint32_t call_guest(Ctx &c, uint32_t fn, std::initializer_list<uint32_t> args) {
     return r;
 }
 
-DispatchStats dispatch_stats() { return {g_blocks.load(), g_interp.load(), g_hle.load()}; }
+DispatchStats dispatch_stats() {
+    DispatchStats d;
+    for (int i = 0; i < std::min(g_ncounters.load(), kMaxCounters); i++) {
+        d.blocks += g_counters[i].blocks.load(std::memory_order_relaxed);
+        d.interp += g_counters[i].interp.load(std::memory_order_relaxed);
+        d.hle += g_counters[i].hle.load(std::memory_order_relaxed);
+    }
+    return d;
+}
 
 } // namespace rt

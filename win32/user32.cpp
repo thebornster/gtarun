@@ -37,7 +37,7 @@ struct Window {
     uint32_t style = 0, exstyle = 0;
     int x = 0, y = 0, w = 640, h = 480;
     std::map<int32_t, uint32_t> longs;
-    std::string title;
+    std::string title, status; // the window shows title + status
     SDL_Window *sdl = nullptr;
 };
 
@@ -420,7 +420,7 @@ W32(SetWindowTextA) {
     if (Window *w = window(a[0])) {
         w->title = a[1] ? cstr(a[1]) : "";
         if (w->sdl)
-            SDL_SetWindowTitle(w->sdl, w->title.c_str());
+            SDL_SetWindowTitle(w->sdl, (w->title + w->status).c_str());
     }
     return 1;
 }
@@ -735,6 +735,16 @@ void window_resize(uint32_t hwnd, int w, int h) {
     win->h = h;
     if (win->sdl)
         SDL_SetWindowSize(win->sdl, w, h);
+}
+
+void window_status(uint32_t hwnd, const std::string &status) {
+    std::lock_guard<std::mutex> l(g_m);
+    Window *win = window(hwnd);
+    if (!win)
+        return;
+    win->status = status;
+    if (win->sdl)
+        SDL_SetWindowTitle(win->sdl, (win->title + status).c_str());
 }
 
 void *sdl_window(uint32_t hwnd) {

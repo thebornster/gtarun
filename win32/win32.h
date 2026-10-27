@@ -60,5 +60,7 @@ void *sdl_window(uint32_t hwnd);
 void post_message(uint32_t hwnd, uint32_t msg, uint32_t wparam, uint32_t lparam);
 // Sets a guest window's client size.
 void window_resize(uint32_t hwnd, int w, int h);
+// Shows status text after a guest window's own title.
+void window_status(uint32_t hwnd, const std::string &status);
 
 } // namespace w32

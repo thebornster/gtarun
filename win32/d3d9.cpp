@@ -10,6 +10,8 @@
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
 
+#include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <vector>
@@ -530,7 +532,32 @@ void screenshot(IDirect3DDevice9 *d) {
     bb->Release();
 }
 
+// Average FPS and the slowest frame of each second, in the window title (and on stderr with GTARUN_FPS).
+void count_frame() {
+    using clock = std::chrono::steady_clock;
+    static const bool print = getenv("GTARUN_FPS");
+    static clock::time_point start = clock::now(), last = start;
+    static uint32_t frames = 0;
+    static double worst = 0;
+    auto now = clock::now();
+    worst = std::max(worst, std::chrono::duration<double, std::milli>(now - last).count());
+    last = now;
+    frames++;
+    double secs = std::chrono::duration<double>(now - start).count();
+    if (secs < 1)
+        return;
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), " - %.0f fps, worst %.1f ms", frames / secs, worst);
+    window_status(g_device_hwnd, buf);
+    if (print)
+        std::fprintf(stderr, "fps %.1f worst %.1f ms\n", frames / secs, worst);
+    start = now;
+    frames = 0;
+    worst = 0;
+}
+
 W32(Dev_Present) {
+    count_frame();
     screenshot(D(a[0]));
     return D(a[0])->Present(P<RECT>(a[1]), P<RECT>(a[2]), HWND(a[3] ? sdl_window(a[3]) : nullptr), nullptr);
 }

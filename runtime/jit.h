@@ -15,6 +15,12 @@ void jit_open_cache(const std::string &path);
 // Compiles the blocks at eips on background threads before the guest first runs them. They join the
 // cache file and are used like its blocks, only while the guest bytes still match.
 void jit_precompile(std::vector<uint32_t> eips);
+// Compiles the functions at eips like hot code, with full optimization, once jit_precompile's blocks are
+// done. They replace those blocks, also where the guest already runs them.
+void jit_precompile_functions(std::vector<uint32_t> eips);
+// Compiled code returns to the dispatcher after every block instead of continuing in the next one, so it
+// sees each block (tracing, verification, stop addresses). Call before jit_block.
+void jit_no_link();
 // Compiled block starting at eip, or nullptr when its first instruction is not liftable and must be
 // interpreted.
 GuestFn jit_block(uint32_t eip);
@@ -34,6 +40,7 @@ struct JitStats {
     uint64_t hot = 0;      // blocks recompiled at tier 2
     double hot_ms = 0;     // background compile time
     uint64_t precompiled = 0; // blocks compiled ahead of first use
+    uint64_t optimized = 0;   // functions compiled at tier 2 ahead of first use
 };
 JitStats jit_stats();
 

@@ -135,17 +135,17 @@ void verify_report(uint32_t eip, const Ctx &in, const Ctx &u, const Ctx &j, cons
     }
     if (d.empty())
         return;
-    std::fprintf(stderr, "verify %08x (unicorn/jit):%s\n  in: eax=%08x ecx=%08x edx=%08x ebx=%08x esp=%08x ebp=%08x "
+    std::fprintf(stderr, "verify %08x (unicorn/jit):%s\n  at %08x, in: eax=%08x ecx=%08x edx=%08x ebx=%08x esp=%08x ebp=%08x "
                          "esi=%08x edi=%08x flags=%08x\n",
-                 eip, d.c_str(), in.gpr[0], in.gpr[1], in.gpr[2], in.gpr[3], in.gpr[4], in.gpr[5], in.gpr[6],
+                 eip, d.c_str(), j.eip, in.gpr[0], in.gpr[1], in.gpr[2], in.gpr[3], in.gpr[4], in.gpr[5], in.gpr[6],
                  in.gpr[7], in.eflags);
 }
 
-// Calls, returns and indirect jumps always leave a compiled block.
-bool leaves_block(uint32_t eip) {
+// Indirect calls and jumps always leave a compiled block.
+bool indirect(uint32_t eip) {
     const uint8_t *p = ptr(eip);
     unsigned ext = (p[1] >> 3) & 7;
-    return p[0] == 0xC3 || p[0] == 0xC2 || p[0] == 0xE8 || (p[0] == 0xFF && ext >= 2 && ext <= 5);
+    return p[0] == 0xFF && ext >= 2 && ext <= 5;
 }
 
 // Runs the block in Unicorn while logging its writes, undoes them, then runs the compiled block.
@@ -158,14 +158,28 @@ int verify_block(Ctx &c, GuestFn f) {
     std::vector<WriteRec> log;
     interp_record_writes(&log);
     int uvec = -1;
+    // Return addresses of the calls the block followed into callees.
+    std::vector<uint32_t> rets;
+    // Unicorn's state after each step and the writes logged by then.
+    std::vector<std::pair<Ctx, size_t>> hist;
     for (int n = 0; n < 1 << 20; n++) {
         uint32_t pre = u.eip;
-        bool leaves = leaves_block(pre);
+        uint8_t op = *ptr(pre);
+        bool leaves = indirect(pre);
         uvec = interp_step(u);
-        // The block runs until it reaches an instruction it did not lift or takes a call, return or
-        // indirect jump; a rep instruction repeating stays.
+        if (hist.size() < 1 << 16)
+            hist.push_back({u, log.size()});
+        // The block runs until it reaches an instruction it did not lift, takes an indirect jump or call,
+        // or returns other than to a call it followed; a rep instruction repeating stays.
         if (uvec >= 0 || leaves || (u.eip != pre && jit_block_has(start, u.eip) != 1))
             break;
+        if (op == 0xE8)
+            rets.push_back(pre + 5);
+        if (op == 0xC3 || op == 0xC2) {
+            if (rets.empty() || rets.back() != u.eip)
+                break;
+            rets.pop_back();
+        }
     }
     interp_record_writes(nullptr);
     std::vector<WriteRec> after = log;
@@ -177,8 +191,27 @@ int verify_block(Ctx &c, GuestFn f) {
     int vec = run_block(c, f);
     if (uvec != vec)
         std::fprintf(stderr, "verify %08x: exception %d in unicorn, %d in jit\n", start, uvec, vec);
-    else if (vec < 0)
+    else if (vec < 0) {
+        // The block may leave earlier than Unicorn stopped (where it did not follow a call, or at a loop
+        // back to its start): compare with the step it left at.
+        for (auto &[h, nlog] : hist) {
+            if (u.eip == c.eip || h.eip != c.eip || std::memcmp(h.gpr, c.gpr, sizeof(c.gpr)))
+                continue;
+            u = h;
+            // Memory then: the final values with the later writes undone, last first.
+            for (size_t i = 0; i < nlog; i++)
+                for (size_t j = log.size(); j-- > nlog;)
+                    for (uint32_t b = 0; b < std::min<uint32_t>(log[j].size, 16); b++) {
+                        uint32_t off = log[j].addr + b - log[i].addr;
+                        if (off < std::min<uint32_t>(log[i].size, 16))
+                            after[i].old[off] = log[j].old[b];
+                    }
+            log.resize(nlog);
+            after.resize(nlog);
+            break;
+        }
         verify_report(start, in, u, c, log, after);
+    }
     return vec;
 }
 
@@ -255,6 +288,8 @@ namespace rt {
 void dispatch_init() {
     if (g_verify)
         jit_track_insns();
+    if (g_verify || g_run.trace || g_run.stop_at)
+        jit_no_link();
     struct sigaction sa = {};
     sa.sa_sigaction = on_signal;
     sa.sa_flags = SA_SIGINFO;

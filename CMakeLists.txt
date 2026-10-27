@@ -114,4 +114,6 @@ foreach(exe ${GUEST_EXES})
   get_filename_component(name ${exe} NAME_WE)
   add_test(NAME run_${name}
     COMMAND sh -c "a=$($<TARGET_FILE:gtarun> --interp ${exe}) && b=$($<TARGET_FILE:gtarun> ${exe}) && echo \"$a / $b\" && test \"$a\" = \"$b\"")
+  add_test(NAME run_${name}_tier2
+    COMMAND sh -c "a=$($<TARGET_FILE:gtarun> --interp ${exe}) && b=$(GTARUN_JIT_TIER=2 $<TARGET_FILE:gtarun> --no-cache ${exe}) && echo \"$a / $b\" && test \"$a\" = \"$b\"")
 endforeach()

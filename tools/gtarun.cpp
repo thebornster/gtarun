@@ -29,19 +29,22 @@ static void precompile_module(const Module &m) {
         exports.push_back(addr);
     for (auto &[ord, addr] : m.ordinals)
         exports.push_back(addr);
-    std::thread([base = m.base, entry = m.entry, exports] { jit_precompile(discover_blocks(base, entry, exports)); })
-        .detach();
+    std::thread([base = m.base, entry = m.entry, exports] {
+        Discovered code = discover_code(base, entry, exports);
+        jit_precompile(std::move(code.blocks));
+        jit_precompile_functions(std::move(code.functions));
+    }).detach();
 }
 
 static void print_stats() {
     auto d = dispatch_stats();
     auto j = jit_stats();
     std::fprintf(stderr, "blocks run %llu, interpreted %llu, hle %llu | compiled %llu blocks (%llu insns) in %.1f ms, "
-                         "%llu interp sites, %llu cached, %llu hot (%.1f ms in background), %llu precompiled\n",
+                         "%llu interp sites, %llu cached, %llu hot (%.1f ms in background), %llu precompiled, %llu optimized ahead\n",
                  (unsigned long long)d.blocks, (unsigned long long)d.interp, (unsigned long long)d.hle,
                  (unsigned long long)j.blocks, (unsigned long long)j.insns, j.compile_ms,
                  (unsigned long long)j.interp_sites, (unsigned long long)j.cached, (unsigned long long)j.hot,
-                 j.hot_ms, (unsigned long long)j.precompiled);
+                 j.hot_ms, (unsigned long long)j.precompiled, (unsigned long long)j.optimized);
 }
 
 static int usage() {

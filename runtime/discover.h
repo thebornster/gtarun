@@ -12,4 +12,10 @@ namespace rt {
 // and calls are followed into any executable section.
 std::vector<uint32_t> discover_blocks(uint32_t image_base, uint32_t entry, const std::vector<uint32_t> &exports = {});
 
+struct Discovered {
+    std::vector<uint32_t> blocks;    // as discover_blocks returns them
+    std::vector<uint32_t> functions; // the blocks reached through a direct call or a code pointer
+};
+Discovered discover_code(uint32_t image_base, uint32_t entry, const std::vector<uint32_t> &exports = {});
+
 } // namespace rt

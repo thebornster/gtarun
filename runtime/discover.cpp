@@ -29,7 +29,7 @@ const Range *find(const std::vector<Range> &rs, uint32_t a) {
 
 } // namespace
 
-std::vector<uint32_t> discover_blocks(uint32_t base, uint32_t entry, const std::vector<uint32_t> &exports) {
+Discovered discover_code(uint32_t base, uint32_t entry, const std::vector<uint32_t> &exports) {
     std::vector<Range> exec, seedable, data;
     uint32_t nt = base + rd32(base + 0x3c);
     uint32_t nsec = rd16(nt + 6), sec = nt + 24 + rd16(nt + 20);
@@ -49,14 +49,25 @@ std::vector<uint32_t> discover_blocks(uint32_t base, uint32_t entry, const std::
             seedable.push_back(r);
     }
 
-    std::vector<uint32_t> out;
-    std::vector<bool> queued(rd32(nt + 24 + 56)); // SizeOfImage
+    Discovered out;
+    uint32_t image_size = rd32(nt + 24 + 56);
+    std::vector<bool> queued(image_size), function(image_size);
     std::deque<uint32_t> todo;
     auto add = [&](uint32_t a, bool pointer) {
         if (!find(pointer ? seedable : exec, a) || queued[a - base])
             return;
         queued[a - base] = true;
         todo.push_back(a);
+    };
+    // Code reached through a pointer or a direct call: what runs as a function, or a switch case.
+    auto add_function = [&](uint32_t a, bool pointer) {
+        if (!find(pointer ? seedable : exec, a))
+            return;
+        add(a, pointer);
+        if (!function[a - base]) {
+            function[a - base] = true;
+            out.functions.push_back(a);
+        }
     };
 
     ZydisDecoder dec;
@@ -65,7 +76,7 @@ std::vector<uint32_t> discover_blocks(uint32_t base, uint32_t entry, const std::
         while (!todo.empty()) {
             uint32_t a = todo.front();
             todo.pop_front();
-            out.push_back(a);
+            out.blocks.push_back(a);
             for (int n = 0;; n++) {
                 const Range *r = find(exec, a);
                 ZydisDecodedInstruction in;
@@ -81,14 +92,14 @@ std::vector<uint32_t> discover_blocks(uint32_t base, uint32_t entry, const std::
                     const ZydisDecodedOperand &op = ops[k];
                     // Function pointers stored or passed as constants (callbacks, vtable setup).
                     if (op.type == ZYDIS_OPERAND_TYPE_IMMEDIATE && !op.imm.is_relative)
-                        add(uint32_t(op.imm.value.u), true);
+                        add_function(uint32_t(op.imm.value.u), true);
                     // Switch tables: jmp [4*reg + table].
                     if (in.mnemonic == ZYDIS_MNEMONIC_JMP && op.type == ZYDIS_OPERAND_TYPE_MEMORY &&
                         op.mem.base == ZYDIS_REGISTER_NONE && op.mem.index != ZYDIS_REGISTER_NONE &&
                         op.mem.scale == 4) {
                         uint32_t t = uint32_t(op.mem.disp.value);
                         for (int e = 0; e < kMaxJumpTable && find(seedable, t) && find(seedable, rd32(t)); e++, t += 4)
-                            add(rd32(t), true);
+                            add_function(rd32(t), true);
                     }
                 }
                 bool direct = in.operand_count_visible > 0 && ops[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE &&
@@ -107,7 +118,7 @@ std::vector<uint32_t> discover_blocks(uint32_t base, uint32_t entry, const std::
                     break;
                 case ZYDIS_CATEGORY_CALL:
                     if (direct)
-                        add(target, false);
+                        add_function(target, false);
                     add(next, false); // the return address
                     break;
                 case ZYDIS_CATEGORY_RET:
@@ -121,15 +132,19 @@ std::vector<uint32_t> discover_blocks(uint32_t base, uint32_t entry, const std::
         }
     };
     // Code reachable from the entry point first: it runs earliest.
-    add(entry, false);
+    add_function(entry, false);
     for (uint32_t e : exports)
-        add(e, false);
+        add_function(e, false);
     walk();
     for (const Range &r : data)
         for (uint32_t a = (r.lo + 3) & ~3u; a + 4 <= r.hi; a += 4)
-            add(rd32(a), true);
+            add_function(rd32(a), true);
     walk();
     return out;
+}
+
+std::vector<uint32_t> discover_blocks(uint32_t base, uint32_t entry, const std::vector<uint32_t> &exports) {
+    return discover_code(base, entry, exports).blocks;
 }
 
 } // namespace rt

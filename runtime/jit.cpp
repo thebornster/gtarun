@@ -258,11 +258,13 @@ void add_object(StringRef data, uint32_t id, bool copy) {
 GuestFn lookup(uint32_t eip, uint32_t id) { return cantFail(g_jit->lookup(fn_name(eip, id))).toPtr<GuestFn>(); }
 
 // Lifts the block at eip into m. Returns the guest byte length, or 0 when the first instruction is not
-// liftable.
-uint32_t lift(Module &m, uint32_t eip, const std::string &name, uint32_t *insns) {
+// liftable. Tier 1 lifts straight-line code, which compiles fast; hot code gets the whole region, so its
+// loops run without returning.
+uint32_t lift(Module &m, uint32_t eip, const std::string &name, uint32_t *insns, bool region) {
     // Decode window: up to the HLE region, which holds no guest code.
     size_t avail = eip < kHleBase ? std::min<size_t>(kHleBase - eip, 16 * kMaxBlockInsns) : 0;
-    auto res = recomp::lift_region(m, eip, ptr(eip), avail, name, kMaxBlockInsns);
+    auto res = region ? recomp::lift_region(m, eip, ptr(eip), avail, name, kMaxBlockInsns)
+                      : recomp::lift_block(m, eip, ptr(eip), avail, name, kMaxBlockInsns);
     if (!res.fn)
         return 0;
     if (g_track) {
@@ -293,7 +295,7 @@ GuestFn compile_fast(uint32_t eip, uint8_t *tier, uint32_t *len_out) {
     LLVMContext ctx;
     auto m = new_module(ctx, *g_tm_fast);
     uint32_t id = g_next_id++, insns = 0;
-    uint32_t len = lift(*m, eip, fn_name(eip, id), &insns);
+    uint32_t len = lift(*m, eip, fn_name(eip, id), &insns, false);
     *len_out = len;
     if (!len) {
         *tier = 0;
@@ -337,7 +339,7 @@ void compile_batch(const std::vector<uint32_t> &eips) {
     uint32_t id = g_next_id++;
     std::vector<CacheFn> fns;
     for (uint32_t eip : eips) {
-        uint32_t insns = 0, len = lift(*m, eip, fn_name(eip, id), &insns);
+        uint32_t insns = 0, len = lift(*m, eip, fn_name(eip, id), &insns, true);
         if (len)
             fns.push_back({eip, len, code_hash(eip, len), 2, 0});
     }

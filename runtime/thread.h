@@ -18,14 +18,18 @@ enum : uint32_t {
     TEB_SELF = 0x18,
     TEB_PID = 0x20,
     TEB_TID = 0x24,
+    TEB_TLS_POINTER = 0x2C,
     TEB_PEB = 0x30,
     TEB_LAST_ERROR = 0x34,
     TEB_TLS_SLOTS = 0xE10,
+    TEB_IMPLICIT_TLS = 0xF10, // our array of implicit TLS blocks, which TEB_TLS_POINTER points at
 };
+constexpr int kImplicitTlsSlots = 32;
 constexpr int kTlsSlots = 64;
 
 enum : uint32_t {
     PEB_IMAGE_BASE = 0x08,
+    PEB_PROCESS_PARAMETERS = 0x10,
     PEB_PROCESS_HEAP = 0x18,
 };
 
@@ -57,6 +61,10 @@ int thread_resume(GuestThread *t);
 int thread_suspend(GuestThread *t);
 // Ends the calling guest thread (ExitThread).
 [[noreturn]] void thread_exit(uint32_t code);
+
+// Registers a module's implicit TLS template (the TLS directory's raw data plus zero fill) and gives
+// every thread, current and future, its own copy. Returns the module's TLS index, or -1 when full.
+int tls_add(uint32_t start, uint32_t size, uint32_t zero_fill);
 
 void set_last_error(uint32_t e);
 uint32_t teb_last_error();

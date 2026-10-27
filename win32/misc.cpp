@@ -1,8 +1,10 @@
-// Small DLLs: advapi32 (registry), winmm, gdi32, ole32, ws2_32, shlwapi, shell32.
+// Small DLLs: advapi32 (registry), winmm, gdi32, ole32, ws2_32, shlwapi, shell32, and the few msvcrt and
+// msacm32 functions BASS imports.
 #include "win32.h"
 
 #include <mach/mach_time.h>
 
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -153,6 +155,12 @@ W32(sock_fail) { return 0xFFFFFFFF; }
 W32(ws_htons) { return ((a[0] & 0xFF) << 8) | ((a[0] >> 8) & 0xFF); }
 W32(ws_inet_addr) { return 0xFFFFFFFF; }
 
+// RtlGenRandom, which rand_s and std::random_device use.
+W32(SystemFunction036) {
+    arc4random_buf(ptr(a[0]), a[1]);
+    return 1;
+}
+
 // --- shlwapi path and string helpers -----------------------------------------------------------------
 
 constexpr uint32_t kMaxPath = 260;
@@ -218,6 +226,8 @@ uint32_t path_rename_extension_fn(const uint32_t *a, bool wide) {
 W32(PathRenameExtensionA) { return path_rename_extension_fn(a, false); }
 W32(PathRenameExtensionW) { return path_rename_extension_fn(a, true); }
 
+W32(SHSetValueA) { return 0; } // settings are not persisted
+
 W32(StrStrIA) {
     if (!a[0] || !a[1])
         return 0;
@@ -244,6 +254,10 @@ uint32_t folder_path(uint32_t csidl, uint32_t out, bool wide) {
 W32(SHGetFolderPathA) { return folder_path(a[1], a[4], false); }
 W32(SHGetFolderPathW) { return folder_path(a[1], a[4], true); }
 
+W32(msvcrt_atoi) { return uint32_t(std::atoi(cstr(a[0]))); }
+W32(mixerOpen) { return 6; }      // MMSYSERR_NODRIVER
+W32(acmStreamSize) { return 5; }  // MMSYSERR_INVALHANDLE: no ACM codecs
+
 const HleDef kDefs[] = {
     {"advapi32.dll", "RegOpenKeyExA", RegOpenKeyExA, 5},
     {"advapi32.dll", "RegOpenKeyA", RegOpenKeyA, 3},
@@ -251,6 +265,7 @@ const HleDef kDefs[] = {
     {"advapi32.dll", "RegCloseKey", RegCloseKey, 1},
     {"advapi32.dll", "RegQueryValueExA", RegQueryValueExA, 6},
     {"advapi32.dll", "RegSetValueExA", RegSetValueExA, 6},
+    {"advapi32.dll", "SystemFunction036", SystemFunction036, 2},
     {"winmm.dll", "timeGetTime", timeGetTime, 0},
     {"winmm.dll", "timeBeginPeriod", timeBeginPeriod, 1},
     {"winmm.dll", "timeEndPeriod", timeEndPeriod, 1},
@@ -268,6 +283,10 @@ const HleDef kDefs[] = {
     {"shlwapi.dll", "PathRenameExtensionA", PathRenameExtensionA, 2},
     {"shlwapi.dll", "PathRenameExtensionW", PathRenameExtensionW, 2},
     {"shlwapi.dll", "StrStrIA", StrStrIA, 2},
+    {"shlwapi.dll", "SHSetValueA", SHSetValueA, 6},
+    {"msvcrt.dll", "atoi", msvcrt_atoi, kCdecl},
+    {"winmm.dll", "mixerOpen", mixerOpen, 5},
+    {"msacm32.dll", "acmStreamSize", acmStreamSize, 4},
     {"shell32.dll", "SHGetFolderPathA", SHGetFolderPathA, 5},
     {"shell32.dll", "SHGetFolderPathW", SHGetFolderPathW, 5},
     {"ws2_32.dll", "#115", WSAStartup, 2},

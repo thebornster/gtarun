@@ -602,6 +602,20 @@ W32(MapWindowPoints) {
     return (uint32_t(uint16_t(dy)) << 16) | uint16_t(dx);
 }
 
+// The guest window with keyboard focus, or 0 when another app is in front.
+W32(GetForegroundWindow) {
+    std::lock_guard<std::mutex> l(g_m);
+    for (auto &[h, w] : g_windows)
+        if (w.sdl && (SDL_GetWindowFlags(w.sdl) & SDL_WINDOW_INPUT_FOCUS))
+            return h;
+    return 0;
+}
+
+W32(IsWindow) {
+    std::lock_guard<std::mutex> l(g_m);
+    return window(a[0]) != nullptr;
+}
+
 W32(GetCursorPos) {
     float x = 0, y = 0;
     if (g_sdl)
@@ -797,7 +811,7 @@ const HleDef kDefs[] = {
     D(SetFocus, 1), D(FindWindowA, 2), D(GetWindowLongA, 2), D(SetWindowLongA, 3), D(GetClientRect, 2),
     D(GetWindowRect, 2), D(GetDesktopWindow, 0), D(SetWindowPos, 7), D(GetWindowPlacement, 2), D(AdjustWindowRect, 3),
     D(AdjustWindowRectEx, 4), D(ClientToScreen, 2), D(ScreenToClient, 2), D(MapWindowPoints, 4), D(GetCursorPos, 1),
-    D(GetKeyboardState, 1), D(MessageBoxW, 4), {"user32.dll", "GetWindowLongW", GetWindowLongA, 2},
+    D(GetKeyboardState, 1), D(GetForegroundWindow, 0), D(IsWindow, 1), D(MessageBoxW, 4), {"user32.dll", "GetWindowLongW", GetWindowLongA, 2},
     {"user32.dll", "SetWindowLongW", SetWindowLongA, 3}, {"user32.dll", "LoadIconW", LoadIconA, 2},
     {"user32.dll", "LoadCursorW", LoadCursorA, 2}, D(PeekMessageA, 5), D(TranslateMessage, 1),
     D(DispatchMessageA, 1), D(SendMessageA, 4), D(PostMessageA, 4), D(GetMessageA, 4), D(PostQuitMessage, 1), D(SetTimer, 4), D(LoadIconA, 2),

@@ -116,6 +116,8 @@ int main(int argc, char **argv) {
     set_dll_init([precompile](Module &d) {
         if (precompile)
             precompile_module(d);
+        for (uint32_t cb : d.tls_callbacks)
+            call_guest(thread_current()->ctx, cb, {d.base, 1, 0});
         call_guest(thread_current()->ctx, d.entry, {d.base, 1, 0});
     });
     if (precompile)

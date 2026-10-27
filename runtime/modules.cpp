@@ -3,6 +3,7 @@
 #include "hle.h"
 #include "mem.h"
 #include "pe.h"
+#include "thread.h"
 
 #include <cstdio>
 #include <deque>
@@ -141,6 +142,18 @@ Module *map_image(const std::string &path, bool expect_dll) {
     if (m->dll != expect_dll)
         std::fprintf(stderr, "loader: %s: unexpected image type\n", name.c_str());
     parse_exports(*m);
+    if (auto tls = pe->dir(recomp::DIR_TLS); tls.rva) {
+        // IMAGE_TLS_DIRECTORY32 holds addresses, already relocated.
+        uint32_t d = base + tls.rva;
+        uint32_t start = rd32(d), end = rd32(d + 4), index_addr = rd32(d + 8), callbacks = rd32(d + 12);
+        int index = tls_add(start, end - start, rd32(d + 16));
+        if (index < 0)
+            std::fprintf(stderr, "loader: %s: no implicit TLS slot left\n", name.c_str());
+        else if (index_addr)
+            wr32(index_addr, uint32_t(index));
+        for (uint32_t cb = callbacks; cb && rd32(cb); cb += 4)
+            m->tls_callbacks.push_back(rd32(cb));
+    }
     Module *raw = m.get();
     g_modules.push_back(std::move(m));
 
@@ -187,6 +200,14 @@ Module *find_module(const std::string &name) {
     return nullptr;
 }
 
+std::vector<Module *> all_modules() {
+    std::lock_guard<std::recursive_mutex> l(g_lock);
+    std::vector<Module *> r;
+    for (auto &m : g_modules)
+        r.push_back(m.get());
+    return r;
+}
+
 Module *module_at(uint32_t addr) {
     std::lock_guard<std::recursive_mutex> l(g_lock);
     for (auto &m : g_modules)
@@ -211,6 +232,16 @@ Module *load_library(const std::string &name) {
     if (path.empty())
         return nullptr;
     return map_image(path, true);
+}
+
+Module *load_library_at(const std::string &host_path) {
+    std::lock_guard<std::recursive_mutex> l(g_lock);
+    std::string n = with_ext(host_path);
+    if (Module *m = find_module(n))
+        return m;
+    if (hle_is_native_dll(n))
+        return native_stub(n);
+    return map_image(host_path, true);
 }
 
 uint32_t get_proc(Module &m, const std::string &name) {

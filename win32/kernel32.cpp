@@ -101,6 +101,12 @@ struct KFind : KObject {
     const char *type() const override { return "find"; }
 };
 
+struct KSnapshot : KObject {
+    std::vector<Module *> modules;
+    size_t next = 0;
+    const char *type() const override { return "snapshot"; }
+};
+
 struct KMapping : KObject {
     std::shared_ptr<KFile> file;
     uint32_t size = 0;
@@ -787,6 +793,65 @@ uint32_t module_handle(uint32_t name_ptr, bool wide) {
 }
 
 W32(GetModuleHandleA) { return module_handle(a[0], false); }
+
+std::string module_path(Module *m) {
+    return std::string(kGameDirWin) + "\\" + (m == module_at(g_exe_base) ? "gta_sa.exe" : m->name);
+}
+
+// Toolhelp snapshots list modules only (TH32CS_SNAPMODULE); other kinds come back empty.
+W32(CreateToolhelp32Snapshot) {
+    auto s = std::make_shared<KSnapshot>();
+    if (a[0] & 0x8)
+        s->modules = all_modules();
+    return handle_new(s);
+}
+
+// MODULEENTRY32, or MODULEENTRY32W when wide (names twice as wide, so the path starts later).
+uint32_t module_next(uint32_t h, uint32_t e, bool wide, bool first) {
+    auto s = handle_as<KSnapshot>(h);
+    if (!s)
+        return 0;
+    if (first)
+        s->next = 0;
+    if (s->next >= s->modules.size()) {
+        set_last_error(ERROR_NO_MORE_FILES);
+        return 0;
+    }
+    Module *m = s->modules[s->next++];
+    uint32_t size = rd32(e);
+    std::memset(ptr(e + 4), 0, size - 4);
+    wr32(e + 4, 1);
+    wr32(e + 8, kPid);
+    wr32(e + 12, 0xFFFF);
+    wr32(e + 16, 0xFFFF);
+    wr32(e + 20, m->base);
+    wr32(e + 24, m->size);
+    wr32(e + 28, m->base);
+    std::string name = m == module_at(g_exe_base) ? "gta_sa.exe" : m->name;
+    if (wide) {
+        put_wstr(e + 32, 256, name);
+        put_wstr(e + 32 + 512, 260, module_path(m));
+    } else {
+        put_str(e + 32, 256, name);
+        put_str(e + 32 + 256, 260, module_path(m));
+    }
+    return 1;
+}
+
+W32(Module32First) { return module_next(a[0], a[1], false, true); }
+W32(Module32Next) { return module_next(a[0], a[1], false, false); }
+W32(Module32FirstW) { return module_next(a[0], a[1], true, true); }
+W32(Module32NextW) { return module_next(a[0], a[1], true, false); }
+
+// K32EnumProcessModules: handles of all modules; the needed size counts every one.
+W32(K32EnumProcessModules) {
+    auto mods = all_modules();
+    for (uint32_t i = 0; i < mods.size() && 4 * (i + 1) <= a[2]; i++)
+        wr32(a[1] + 4 * i, mods[i]->base);
+    if (a[3])
+        wr32(a[3], uint32_t(4 * mods.size()));
+    return 1;
+}
 W32(GetModuleHandleW) { return module_handle(a[0], true); }
 
 // GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS (4) takes an address in the module instead of a name.
@@ -828,7 +893,14 @@ W32(GetModuleFileNameA) { return module_file_name(a[0], a[1], a[2], false); }
 W32(GetModuleFileNameW) { return module_file_name(a[0], a[1], a[2], true); }
 
 uint32_t load_library_named(const std::string &name) {
-    Module *m = load_library(name);
+    Module *m = nullptr;
+    struct stat st;
+    std::string host;
+    if (name.find_first_of("\\/") != std::string::npos &&
+        stat((host = vfs_host(vfs_full(name))).c_str(), &st) == 0 && S_ISREG(st.st_mode))
+        m = load_library_at(host);
+    else
+        m = load_library(name);
     log("LoadLibrary %s -> %08x", name.c_str(), m ? m->base : 0);
     if (!m) {
         set_last_error(126);
@@ -1591,7 +1663,8 @@ const HleDef kDefs[] = {
     D(IsProcessorFeaturePresent, 1), D(GetModuleHandleA, 1), D(GetModuleHandleW, 1), D(GetModuleFileNameA, 3),
     D(GetModuleFileNameW, 3), D(LoadLibraryA, 1), D(LoadLibraryW, 1), D(EncodePointer, 1),
     DA("DecodePointer", EncodePointer, 1), DA("GetStartupInfoW", GetStartupInfoA, 1), D(GetCommandLineW, 0),
-    D(GetModuleHandleExA, 3), D(GetModuleHandleExW, 3), D(LoadLibraryExA, 3), D(LoadLibraryExW, 3),
+    D(GetModuleHandleExA, 3), D(CreateToolhelp32Snapshot, 2), D(Module32First, 2), D(Module32Next, 2),
+    D(Module32FirstW, 2), D(Module32NextW, 2), D(K32EnumProcessModules, 4), D(GetModuleHandleExW, 3), D(LoadLibraryExA, 3), D(LoadLibraryExW, 3),
     D(FlushInstructionCache, 3), D(GetConsoleMode, 2), D(GetConsoleCP, 0), DA("GetConsoleOutputCP", GetConsoleCP, 0),
     D(GetPrivateProfileIntA, 4), D(GetPrivateProfileIntW, 4), D(GetPrivateProfileStringA, 6),
     D(GetPrivateProfileStringW, 6), D(GetPrivateProfileSectionA, 4), D(GetPrivateProfileSectionW, 4),

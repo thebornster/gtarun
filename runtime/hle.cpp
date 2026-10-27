@@ -83,7 +83,7 @@ bool hle_is_native_dll(const std::string &dll) {
         "kernel32.dll", "ntdll.dll", "user32.dll", "gdi32.dll", "advapi32.dll", "winmm.dll", "ws2_32.dll",
         "wsock32.dll",  "ole32.dll", "oleaut32.dll", "shell32.dll", "shlwapi.dll", "version.dll", "d3d9.dll",
         "dinput8.dll", "dsound.dll", "imm32.dll",  "comctl32.dll", "comdlg32.dll", "d3dx9_25.dll",
-        "ddraw.dll",   "d3d8.dll",  "dpnhpast.dll",
+        "ddraw.dll",   "d3d8.dll",  "dpnhpast.dll", "msvcrt.dll", "msacm32.dll",
     };
     return native.count(lower(dll)) != 0;
 }

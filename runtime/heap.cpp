@@ -119,7 +119,8 @@ uint32_t heap_realloc(uint32_t p, uint32_t size, bool zero) {
         return 0;
     uint32_t c = rd32(p - kHdr + 4);
     uint32_t cap = c == 0xFFFF ? old : class_size(c);
-    if (size <= cap && c != 0xFFFF) {
+    // Shrinking stays in place, as on Windows: the game shrinks its effects pool and keeps pointers into it.
+    if (size <= cap) {
         if (zero && size > old)
             std::memset(ptr(p + old), 0, size - old);
         wr32(p - kHdr, size);

@@ -729,7 +729,25 @@ W32(Sleep) {
     return 0;
 }
 
-W32(WaitForSingleObject) { return wait_objects({handle_get(a[0])}, false, a[1]); }
+// gta_sa.exe's CdStreamSync sees a read pending, sets the channel's bLocked and waits for the stream thread
+// to signal. A read finishing in between is never signalled. Native code keeps that window a few cycles
+// wide; between translated blocks it hangs loading, so that wait also ends once the channel is idle.
+constexpr uint32_t kCdStreamSyncWait = 0x156cdb4;
+
+W32(WaitForSingleObject) {
+    auto o = handle_get(a[0]);
+    if (a[1] != kInfinite || rd32(c.gpr[R_ESP]) != kCdStreamSyncWait)
+        return wait_objects({o}, false, a[1]);
+    uint32_t channel = c.gpr[R_ESI];
+    while (wait_objects({o}, false, 10) == kWaitTimeout) {
+        // No sectors left and bReading cleared: the stream thread is done with this read.
+        if (rd32(channel + 4) == 0 && ptr(channel)[0xe] == 0) {
+            wait_objects({o}, false, 0); // a signal racing with the check above
+            break;
+        }
+    }
+    return 0;
+}
 
 W32(CreateEventA) {
     auto e = std::make_shared<KEvent>();

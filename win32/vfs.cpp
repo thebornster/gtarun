@@ -84,8 +84,12 @@ std::string vfs_full(const std::string &win) {
         p = "\\" + p;
     }
     std::vector<std::string> parts = split(base.substr(2) + p), out;
-    for (auto &s : parts) {
-        if (s == ".")
+    for (auto s : parts) {
+        // Win32 drops trailing spaces and dots from path components ("DEFAULT.IDE " opens DEFAULT.IDE).
+        if (s != "." && s != "..")
+            while (!s.empty() && (s.back() == ' ' || s.back() == '.'))
+                s.pop_back();
+        if (s.empty() || s == ".")
             continue;
         if (s == "..") {
             if (!out.empty())

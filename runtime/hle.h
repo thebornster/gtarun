@@ -33,6 +33,8 @@ bool hle_is_native_dll(const std::string &dll);
 inline bool hle_is_thunk(uint32_t eip) { return eip >= 0xFFF00000u && eip < 0xFFFF0000u; }
 // Executes the HLE call at c.eip and returns to the guest caller.
 void hle_call(Ctx &c);
+// Name of the native function running on this thread, or nullptr.
+const char *hle_current();
 
 std::string lower(std::string s);
 

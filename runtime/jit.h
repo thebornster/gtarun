@@ -14,6 +14,8 @@ void jit_open_cache(const std::string &path);
 // Compiled block starting at eip, or nullptr when its first instruction is not liftable and must be
 // interpreted.
 GuestFn jit_block(uint32_t eip);
+// Guest bytes covered by the block at eip, once jit_block has compiled it.
+uint32_t jit_block_len(uint32_t eip);
 
 struct JitStats {
     uint64_t blocks = 0;

@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <map>
+#include <deque>
 #include <mutex>
 #include <set>
 #include <vector>
@@ -26,7 +27,8 @@ struct Thunk {
 std::mutex g_lock;
 std::map<std::string, HleDef> g_defs; // "dll!name"
 std::map<std::string, uint32_t> g_by_name;
-std::vector<Thunk> g_thunks;
+std::deque<Thunk> g_thunks; // references stay valid as thunks are added
+thread_local const char *t_current;
 
 uint32_t make_thunk(const std::string &key, HleFn fn, int nargs) {
     uint32_t addr = kFirstThunk + uint32_t(g_thunks.size()) * kThunkSize;
@@ -83,15 +85,16 @@ bool hle_is_native_dll(const std::string &dll) {
 
 void hle_call(Ctx &c) {
     uint32_t idx = (c.eip - kFirstThunk) / kThunkSize;
-    Thunk t;
+    const Thunk *tp;
     {
         std::lock_guard<std::mutex> l(g_lock);
         if (c.eip < kFirstThunk || idx >= g_thunks.size()) {
             std::fprintf(stderr, "hle: jump to bad thunk address %08x\n", c.eip);
             std::abort();
         }
-        t = g_thunks[idx];
+        tp = &g_thunks[idx];
     }
+    const Thunk &t = *tp;
     uint32_t esp = c.gpr[R_ESP];
     uint32_t ret = rd32(esp);
     if (!t.fn) {
@@ -102,12 +105,17 @@ void hle_call(Ctx &c) {
     const auto *args = reinterpret_cast<const uint32_t *>(ptr(esp + 4));
     // The handler may move eip itself (e.g. to enter guest code); then it owns the stack too.
     c.eip = 0;
+    const char *outer = t_current;
+    t_current = t.name.c_str();
     uint32_t r = t.fn(c, args);
+    t_current = outer;
     if (c.eip)
         return;
     c.gpr[R_EAX] = r;
     c.gpr[R_ESP] = esp + 4 + (t.nargs > 0 ? 4 * uint32_t(t.nargs) : 0);
     c.eip = ret;
 }
+
+const char *hle_current() { return t_current; }
 
 } // namespace rt

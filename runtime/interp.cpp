@@ -5,8 +5,10 @@
 
 #include <unicorn/unicorn.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 namespace rt {
 
@@ -24,6 +26,7 @@ struct Engine {
     uc_engine *uc = nullptr;
     int vector = -1;
     uint32_t fs_base = ~0u;
+    std::vector<WriteRec> *log = nullptr;
 };
 
 thread_local Engine t_eng;
@@ -31,6 +34,14 @@ thread_local Engine t_eng;
 bool hook_bad(uc_engine *, uc_mem_type t, uint64_t addr, int size, int64_t, void *) {
     std::fprintf(stderr, "interp: bad access type %d at %llx size %d\n", int(t), (unsigned long long)addr, size);
     return false;
+}
+
+void hook_write(uc_engine *, uc_mem_type, uint64_t addr, int size, int64_t, void *) {
+    if (!t_eng.log)
+        return;
+    WriteRec r{uint32_t(addr), uint32_t(size), {}};
+    std::memcpy(r.old, ptr(r.addr), std::min<size_t>(size_t(size), sizeof(r.old)));
+    t_eng.log->push_back(r);
 }
 
 void hook_intr(uc_engine *uc, uint32_t intno, void *) {
@@ -66,8 +77,9 @@ Engine &engine() {
         std::fprintf(stderr, "interp: mapping guest memory: %s\n", uc_strerror(err));
         std::abort();
     }
-    uc_hook h, h2;
+    uc_hook h, h2, h3;
     uc_hook_add(t_eng.uc, &h, UC_HOOK_INTR, (void *)hook_intr, nullptr, 1, 0);
+    uc_hook_add(t_eng.uc, &h3, UC_HOOK_MEM_WRITE, (void *)hook_write, nullptr, 1, 0);
     uc_hook_add(t_eng.uc, &h2, UC_HOOK_MEM_INVALID, (void *)hook_bad, nullptr, 1, 0);
     uc_mem_map(t_eng.uc, kGdt, kPage, UC_PROT_READ | UC_PROT_WRITE);
     uc_x86_mmr gdtr = {0, kGdt, 8 * 8 - 1, 0};
@@ -82,6 +94,8 @@ Engine &engine() {
 }
 
 } // namespace
+
+void interp_record_writes(std::vector<WriteRec> *log) { t_eng.log = log; }
 
 int interp_step(Ctx &c) {
     Engine &e = engine();

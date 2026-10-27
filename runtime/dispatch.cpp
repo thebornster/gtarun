@@ -10,10 +10,16 @@
 #include <signal.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
 
 namespace rt {
 
@@ -23,6 +29,7 @@ namespace {
 
 thread_local int t_raised = -1;
 thread_local uint32_t t_block = 0;
+thread_local const Ctx *t_ctx;
 std::atomic<uint64_t> g_blocks, g_interp, g_hle;
 
 [[noreturn]] void guest_fault(const Ctx &c, int vec) {
@@ -40,12 +47,113 @@ void on_signal(int sig, siginfo_t *si, void *) {
     char buf[160];
     int n;
     if (a >= base && a < base + kGuestSpan)
-        n = std::snprintf(buf, sizeof(buf), "signal %d: guest access to %08x in block %08x\n", sig, uint32_t(a - base),
-                          t_block);
+        n = std::snprintf(buf, sizeof(buf), "signal %d: guest access to %08x in block %08x (in %s)\n", sig,
+                          uint32_t(a - base), t_block, hle_current() ? hle_current() : "guest code");
     else
-        n = std::snprintf(buf, sizeof(buf), "signal %d: host fault at %p in block %08x\n", sig, si->si_addr, t_block);
+        n = std::snprintf(buf, sizeof(buf), "signal %d: host fault at %p in block %08x (in %s)\n", sig, si->si_addr,
+                          t_block, hle_current() ? hle_current() : "guest code");
     write(2, buf, size_t(n));
+    if (t_ctx) {
+        const Ctx &c = *t_ctx;
+        n = std::snprintf(buf, sizeof(buf), "  eax=%08x ecx=%08x edx=%08x ebx=%08x esp=%08x ebp=%08x esi=%08x edi=%08x fs=%08x\n",
+                          c.gpr[0], c.gpr[1], c.gpr[2], c.gpr[3], c.gpr[4], c.gpr[5], c.gpr[6], c.gpr[7], c.fs_base);
+        write(2, buf, size_t(n));
+    }
     _exit(5);
+}
+
+int run_block(Ctx &c, GuestFn f) {
+    t_raised = -1;
+    f(&c, g_mem);
+    return t_raised;
+}
+
+// GTARUN_VERIFY=N: the first N runs of each block also execute in Unicorn, from the same state, and any
+// difference in registers, x87 state or the memory Unicorn wrote is reported once per block.
+const int g_verify = [] {
+    const char *e = getenv("GTARUN_VERIFY");
+    return e ? std::atoi(e) : 0;
+}();
+std::mutex g_verify_m;
+std::unordered_map<uint32_t, int> g_verify_runs;
+
+bool verify_due(uint32_t eip) {
+    std::lock_guard<std::mutex> l(g_verify_m);
+    return g_verify_runs[eip]++ < g_verify;
+}
+
+void verify_report(uint32_t eip, const Ctx &in, const Ctx &u, const Ctx &j, const std::vector<WriteRec> &log,
+                   const std::vector<WriteRec> &after) {
+    static const char *names[8] = {"eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"};
+    std::string d;
+    char b[128];
+    auto add = [&](const char *fmt, auto... v) {
+        std::snprintf(b, sizeof(b), fmt, v...);
+        d += b;
+    };
+    for (int i = 0; i < 8; i++)
+        if (u.gpr[i] != j.gpr[i])
+            add(" %s=%08x/%08x", names[i], u.gpr[i], j.gpr[i]);
+    if (u.eip != j.eip)
+        add(" eip=%08x/%08x", u.eip, j.eip);
+    constexpr uint32_t kFlags = 0xCC5; // CF PF ZF SF DF OF
+    if ((u.eflags ^ j.eflags) & kFlags)
+        add(" flags=%03x/%03x", u.eflags & kFlags, j.eflags & kFlags);
+    if (u.fpu_top != j.fpu_top || u.fpu_valid != j.fpu_valid)
+        add(" fpu top=%u/%u valid=%02x/%02x", u.fpu_top, j.fpu_top, u.fpu_valid, j.fpu_valid);
+    if ((u.fpu_sw ^ j.fpu_sw) & 0x4700)
+        add(" fsw=%04x/%04x", u.fpu_sw & 0x4700, j.fpu_sw & 0x4700);
+    for (int i = 0; i < 8; i++) {
+        double x = u.st[i], y = j.st[i];
+        bool same = x == y || (std::isnan(x) && std::isnan(y)) ||
+                    std::fabs(x - y) <= 1e-12 * std::max(std::fabs(x), std::fabs(y));
+        if ((u.fpu_valid & j.fpu_valid & (1 << i)) && !same)
+            add(" st%d=%.17g/%.17g", i, x, y);
+    }
+    for (size_t i = 0; i < log.size(); i++) {
+        uint32_t n = std::min<uint32_t>(log[i].size, 16);
+        if (std::memcmp(ptr(log[i].addr), after[i].old, n) == 0)
+            continue;
+        uint64_t x = 0, y = 0;
+        std::memcpy(&x, after[i].old, std::min<uint32_t>(n, 8));
+        std::memcpy(&y, ptr(log[i].addr), std::min<uint32_t>(n, 8));
+        add(" [%08x]:%u=%llx/%llx", log[i].addr, n, (unsigned long long)x, (unsigned long long)y);
+    }
+    if (d.empty())
+        return;
+    std::fprintf(stderr, "verify %08x (unicorn/jit):%s\n  in: eax=%08x ecx=%08x edx=%08x ebx=%08x esp=%08x ebp=%08x "
+                         "esi=%08x edi=%08x flags=%08x\n",
+                 eip, d.c_str(), in.gpr[0], in.gpr[1], in.gpr[2], in.gpr[3], in.gpr[4], in.gpr[5], in.gpr[6],
+                 in.gpr[7], in.eflags);
+}
+
+// Runs the block in Unicorn while logging its writes, undoes them, then runs the compiled block.
+int verify_block(Ctx &c, GuestFn f) {
+    uint32_t start = c.eip, end = start + jit_block_len(start);
+    Ctx in = c, u = c;
+    std::vector<WriteRec> log;
+    interp_record_writes(&log);
+    int uvec = -1;
+    for (int n = 0; n < 1 << 20; n++) {
+        uint32_t pre = u.eip;
+        uvec = interp_step(u);
+        // Within a block execution only moves forward, except a rep instruction repeating itself.
+        if (uvec >= 0 || !(u.eip == pre || (u.eip > pre && u.eip < end)))
+            break;
+    }
+    interp_record_writes(nullptr);
+    std::vector<WriteRec> after = log;
+    for (auto &r : after)
+        std::memcpy(r.old, ptr(r.addr), std::min<uint32_t>(r.size, 16));
+    for (auto it = log.rbegin(); it != log.rend(); ++it)
+        std::memcpy(ptr(it->addr), it->old, std::min<uint32_t>(it->size, 16));
+    c = in;
+    int vec = run_block(c, f);
+    if (uvec != vec)
+        std::fprintf(stderr, "verify %08x: exception %d in unicorn, %d in jit\n", start, uvec, vec);
+    else if (vec < 0)
+        verify_report(start, in, u, c, log, after);
+    return vec;
 }
 
 // One guest step: a block, an HLE call or an interpreted instruction.
@@ -65,15 +173,14 @@ void step(Ctx &c) {
         _exit(0);
     }
     t_block = c.eip;
+    t_ctx = &c;
     if (g_run.trace)
         std::fprintf(stderr, "block %08x\n", c.eip);
     GuestFn f = g_run.interp_only ? nullptr : jit_block(c.eip);
     int vec;
     if (f) {
         g_blocks++;
-        t_raised = -1;
-        f(&c, g_mem);
-        vec = t_raised;
+        vec = g_verify && verify_due(c.eip) ? verify_block(c, f) : run_block(c, f);
     } else {
         g_interp++;
         vec = interp_step(c);

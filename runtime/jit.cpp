@@ -59,6 +59,7 @@ struct Entry {
     std::atomic<GuestFn> fn{nullptr};
     std::atomic<uint32_t> hits{0};
     std::atomic<uint8_t> tier{0};
+    uint32_t len = 0; // guest bytes covered
 };
 
 orc::LLJIT *g_jit; // leaked: the worker may still be using it during static destruction
@@ -271,12 +272,13 @@ void verify(Module &m) {
 }
 
 // Tier 1 under g_compile_lock. Sets *tier to 0 when the block must be interpreted.
-GuestFn compile_fast(uint32_t eip, uint8_t *tier) {
+GuestFn compile_fast(uint32_t eip, uint8_t *tier, uint32_t *len_out) {
     auto t0 = std::chrono::steady_clock::now();
     LLVMContext ctx;
     auto m = new_module(ctx, *g_tm_fast);
     uint32_t id = g_next_id++, insns = 0;
     uint32_t len = lift(*m, eip, fn_name(eip, id), &insns);
+    *len_out = len;
     if (!len) {
         *tier = 0;
         return nullptr;
@@ -295,7 +297,7 @@ GuestFn compile_fast(uint32_t eip, uint8_t *tier) {
     return fn;
 }
 
-GuestFn from_cache(uint32_t eip, uint8_t *tier) {
+GuestFn from_cache(uint32_t eip, uint8_t *tier, uint32_t *len_out) {
     auto it = g_index.find(eip);
     if (it == g_index.end())
         return nullptr;
@@ -308,6 +310,7 @@ GuestFn from_cache(uint32_t eip, uint8_t *tier) {
         o.added = true;
     }
     *tier = uint8_t(r.fn.tier);
+    *len_out = r.fn.len;
     g_stats.cached++;
     return lookup(eip, o.id);
 }
@@ -413,16 +416,24 @@ GuestFn jit_block(uint32_t eip) {
             return it->second.fn.load(std::memory_order_acquire);
     }
     uint8_t tier = 0;
-    GuestFn fn = from_cache(eip, &tier);
+    uint32_t len = 0;
+    GuestFn fn = from_cache(eip, &tier, &len);
     if (!fn)
-        fn = compile_fast(eip, &tier);
+        fn = compile_fast(eip, &tier, &len);
     if (!fn)
         g_stats.interp_sites++;
     std::unique_lock<std::shared_mutex> l(g_cache_lock);
     Entry &n = g_cache[eip];
     n.fn.store(fn, std::memory_order_release);
     n.tier = tier;
+    n.len = len;
     return fn;
+}
+
+uint32_t jit_block_len(uint32_t eip) {
+    std::shared_lock<std::shared_mutex> l(g_cache_lock);
+    auto it = g_cache.find(eip);
+    return it == g_cache.end() ? 0 : it->second.len;
 }
 
 JitStats jit_stats() {

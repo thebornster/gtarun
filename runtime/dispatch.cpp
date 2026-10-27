@@ -31,7 +31,8 @@ std::atomic<uint64_t> g_blocks, g_interp, g_hle;
                  m ? c.eip - m->base : 0);
     std::fprintf(stderr, "  eax=%08x ecx=%08x edx=%08x ebx=%08x esp=%08x ebp=%08x esi=%08x edi=%08x\n", c.gpr[0],
                  c.gpr[1], c.gpr[2], c.gpr[3], c.gpr[4], c.gpr[5], c.gpr[6], c.gpr[7]);
-    std::exit(4);
+    std::fflush(nullptr);
+    std::quick_exit(4);
 }
 
 void on_signal(int sig, siginfo_t *si, void *) {

@@ -96,7 +96,8 @@ void hle_call(Ctx &c) {
     uint32_t ret = rd32(esp);
     if (!t.fn) {
         std::fprintf(stderr, "hle: unimplemented %s called from %08x\n", t.name.c_str(), ret);
-        std::exit(3);
+        std::fflush(nullptr);
+        std::quick_exit(3);
     }
     const auto *args = reinterpret_cast<const uint32_t *>(ptr(esp + 4));
     // The handler may move eip itself (e.g. to enter guest code); then it owns the stack too.

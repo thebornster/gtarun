@@ -645,7 +645,7 @@ W32(GetCurrentThreadId) { return thread_current()->id; }
     std::fflush(stdout);
     std::fflush(stderr);
     std::fprintf(stderr, "process exit %u\n", code);
-    _exit(int(code));
+    std::quick_exit(int(code));
 }
 
 W32(ExitProcess) { exit_process(a[0]); }

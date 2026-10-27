@@ -66,6 +66,7 @@ void vfs_init(const std::string &game_dir, const std::string &drive_c) {
     g_drive_c = drive_c;
     mkdir(drive_c.c_str(), 0755);
     mkdir((drive_c + "/My Documents").c_str(), 0755);
+    mkdir((drive_c + "/Application Data").c_str(), 0755);
 }
 
 std::string vfs_full(const std::string &win) {

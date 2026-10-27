@@ -563,14 +563,57 @@ W32(GetWindowPlacement) {
 W32(AdjustWindowRect) { return 1; }
 W32(AdjustWindowRectEx) { return 1; }
 
+// Screen position of a window's client area; the desktop and unknown windows are at 0, 0. Under g_m.
+void client_origin(uint32_t hwnd, int *x, int *y) {
+    *x = *y = 0;
+    if (Window *w = window(hwnd); w && w->sdl)
+        SDL_GetWindowPosition(w->sdl, x, y);
+}
+
 W32(ClientToScreen) {
     std::lock_guard<std::mutex> l(g_m);
-    Window *w = window(a[0]);
-    int x = 0, y = 0;
-    if (w && w->sdl)
-        SDL_GetWindowPosition(w->sdl, &x, &y);
+    int x, y;
+    client_origin(a[0], &x, &y);
     wr32(a[1], rd32(a[1]) + uint32_t(x));
     wr32(a[1] + 4, rd32(a[1] + 4) + uint32_t(y));
+    return 1;
+}
+
+W32(ScreenToClient) {
+    std::lock_guard<std::mutex> l(g_m);
+    int x, y;
+    client_origin(a[0], &x, &y);
+    wr32(a[1], rd32(a[1]) - uint32_t(x));
+    wr32(a[1] + 4, rd32(a[1] + 4) - uint32_t(y));
+    return 1;
+}
+
+W32(MapWindowPoints) {
+    std::lock_guard<std::mutex> l(g_m);
+    int fx, fy, tx, ty;
+    client_origin(a[0], &fx, &fy);
+    client_origin(a[1], &tx, &ty);
+    int dx = fx - tx, dy = fy - ty;
+    for (uint32_t i = 0; i < a[3]; i++) {
+        uint32_t p = a[2] + 8 * i;
+        wr32(p, rd32(p) + uint32_t(dx));
+        wr32(p + 4, rd32(p + 4) + uint32_t(dy));
+    }
+    return (uint32_t(uint16_t(dy)) << 16) | uint16_t(dx);
+}
+
+W32(GetCursorPos) {
+    float x = 0, y = 0;
+    if (g_sdl)
+        SDL_GetGlobalMouseState(&x, &y);
+    wr32(a[0], uint32_t(int(x)));
+    wr32(a[0] + 4, uint32_t(int(y)));
+    return 1;
+}
+
+W32(GetKeyboardState) {
+    for (int i = 0; i < 256; i++)
+        ptr(a[0])[i] = g_vk[i].load();
     return 1;
 }
 
@@ -689,6 +732,10 @@ W32(MessageBoxA) {
     std::fprintf(stderr, "MessageBox [%s]: %s\n", a[2] ? cstr(a[2]) : "", a[1] ? cstr(a[1]) : "");
     return 1; // IDOK
 }
+W32(MessageBoxW) {
+    std::fprintf(stderr, "MessageBox [%s]: %s\n", get_wstr(a[2]).c_str(), get_wstr(a[1]).c_str());
+    return 1; // IDOK
+}
 
 W32(DialogBoxParamA) {
     std::fprintf(stderr, "DialogBoxParam template=%x not supported; returning IDOK\n", a[1]);
@@ -749,7 +796,10 @@ const HleDef kDefs[] = {
     D(UpdateWindow, 1), D(SetWindowTextA, 2), D(IsIconic, 1), D(GetMenu, 1), D(SetForegroundWindow, 1),
     D(SetFocus, 1), D(FindWindowA, 2), D(GetWindowLongA, 2), D(SetWindowLongA, 3), D(GetClientRect, 2),
     D(GetWindowRect, 2), D(GetDesktopWindow, 0), D(SetWindowPos, 7), D(GetWindowPlacement, 2), D(AdjustWindowRect, 3),
-    D(AdjustWindowRectEx, 4), D(ClientToScreen, 2), D(PeekMessageA, 5), D(TranslateMessage, 1),
+    D(AdjustWindowRectEx, 4), D(ClientToScreen, 2), D(ScreenToClient, 2), D(MapWindowPoints, 4), D(GetCursorPos, 1),
+    D(GetKeyboardState, 1), D(MessageBoxW, 4), {"user32.dll", "GetWindowLongW", GetWindowLongA, 2},
+    {"user32.dll", "SetWindowLongW", SetWindowLongA, 3}, {"user32.dll", "LoadIconW", LoadIconA, 2},
+    {"user32.dll", "LoadCursorW", LoadCursorA, 2}, D(PeekMessageA, 5), D(TranslateMessage, 1),
     D(DispatchMessageA, 1), D(SendMessageA, 4), D(PostMessageA, 4), D(GetMessageA, 4), D(PostQuitMessage, 1), D(SetTimer, 4), D(LoadIconA, 2),
     D(LoadCursorA, 2), D(SetCursor, 1), D(ShowCursor, 1), D(SetCursorPos, 2), D(ClipCursor, 1), D(SetCapture, 1),
     D(ReleaseCapture, 0), D(GetKeyState, 1), D(GetAsyncKeyState, 1), D(GetKeyboardLayout, 1), D(EnumDisplaySettingsA, 3), D(EnumDisplaySettingsW, 3), D(MapVirtualKeyA, 2),

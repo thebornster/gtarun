@@ -1,4 +1,4 @@
-// Small DLLs: advapi32 (registry), winmm, gdi32, ole32, ws2_32, shlwapi.
+// Small DLLs: advapi32 (registry), winmm, gdi32, ole32, ws2_32, shlwapi, shell32.
 #include "win32.h"
 
 #include <mach/mach_time.h>
@@ -226,6 +226,24 @@ W32(StrStrIA) {
     return at == std::string::npos ? 0 : a[0] + uint32_t(at);
 }
 
+// --- shell32 ----------------------------------------------------------------------------------------
+
+// Special folders under the stand-in C: drive; the documents folder matches the registry's Personal value.
+uint32_t folder_path(uint32_t csidl, uint32_t out, bool wide) {
+    std::string p;
+    switch (csidl & 0xFF) {
+    case 0x05: p = "C:\\My Documents"; break;                            // CSIDL_PERSONAL
+    case 0x1A: case 0x1C: case 0x23: p = "C:\\Application Data"; break; // CSIDL_(LOCAL_|COMMON_)APPDATA
+    case 0x24: p = "C:\\WINDOWS"; break;                                 // CSIDL_WINDOWS
+    case 0x25: p = "C:\\WINDOWS\\system32"; break;                     // CSIDL_SYSTEM
+    default: return 0x80070057;                                          // E_INVALIDARG
+    }
+    set_str(out, p, wide);
+    return 0;
+}
+W32(SHGetFolderPathA) { return folder_path(a[1], a[4], false); }
+W32(SHGetFolderPathW) { return folder_path(a[1], a[4], true); }
+
 const HleDef kDefs[] = {
     {"advapi32.dll", "RegOpenKeyExA", RegOpenKeyExA, 5},
     {"advapi32.dll", "RegOpenKeyA", RegOpenKeyA, 3},
@@ -250,6 +268,8 @@ const HleDef kDefs[] = {
     {"shlwapi.dll", "PathRenameExtensionA", PathRenameExtensionA, 2},
     {"shlwapi.dll", "PathRenameExtensionW", PathRenameExtensionW, 2},
     {"shlwapi.dll", "StrStrIA", StrStrIA, 2},
+    {"shell32.dll", "SHGetFolderPathA", SHGetFolderPathA, 5},
+    {"shell32.dll", "SHGetFolderPathW", SHGetFolderPathW, 5},
     {"ws2_32.dll", "#115", WSAStartup, 2},
     {"ws2_32.dll", "#116", WSACleanup, 0},
     {"ws2_32.dll", "#111", WSAGetLastError, 0},

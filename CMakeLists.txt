@@ -35,8 +35,36 @@ add_executable(recomp
 target_compile_options(recomp PRIVATE -Wall -Wextra)
 target_link_libraries(recomp PRIVATE recomp_core)
 
+add_library(runtime STATIC
+  runtime/mem.cpp
+  runtime/hle.cpp
+  runtime/modules.cpp
+  runtime/jit.cpp
+  runtime/interp.cpp
+  runtime/dispatch.cpp
+  runtime/thread.cpp
+  runtime/objects.cpp
+  runtime/heap.cpp
+  runtime/com.cpp
+  win32/vfs.cpp
+  win32/kernel32.cpp
+  win32/user32.cpp
+  win32/misc.cpp
+  win32/ddraw.cpp
+  win32/dsound.cpp
+  win32/dinput8.cpp
+)
+target_include_directories(runtime PUBLIC runtime win32)
+target_compile_options(runtime PRIVATE -Wall -Wextra)
+target_link_libraries(runtime PUBLIC recomp_core PkgConfig::UNICORN)
+
+add_executable(gtarun tools/gtarun.cpp)
+target_compile_options(gtarun PRIVATE -Wall -Wextra)
+target_link_libraries(gtarun PRIVATE runtime)
+
 add_executable(difftest tests/difftest.cpp)
 target_compile_options(difftest PRIVATE -Wall -Wextra)
+target_include_directories(difftest PRIVATE runtime)
 target_link_libraries(difftest PRIVATE recomp_core PkgConfig::UNICORN)
 
 # Test guest programs: freestanding i686 Windows PE images built with Homebrew LLVM/LLD.
@@ -51,7 +79,7 @@ foreach(src ${GUEST_PROGS})
   add_custom_command(
     OUTPUT ${exe}
     COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/guest
-    COMMAND ${GUEST_CLANG} -target i686-pc-windows-msvc -O2 -ffreestanding -fno-stack-protector
+    COMMAND ${GUEST_CLANG} -target i686-pc-windows-msvc -march=pentiumpro -O2 -fno-math-errno -ffreestanding -fno-stack-protector
             -fno-builtin -c ${src} -o ${obj}
     COMMAND ${GUEST_LINK} /nologo /nodefaultlib /entry:entry /subsystem:console
             /base:0x400000 /fixed ${obj} /out:${exe}
@@ -60,3 +88,11 @@ foreach(src ${GUEST_PROGS})
   list(APPEND GUEST_EXES ${exe})
 endforeach()
 add_custom_target(guest_progs ALL DEPENDS ${GUEST_EXES})
+
+# Each guest program must produce the same result translated and fully interpreted.
+enable_testing()
+foreach(exe ${GUEST_EXES})
+  get_filename_component(name ${exe} NAME_WE)
+  add_test(NAME run_${name}
+    COMMAND sh -c "a=$($<TARGET_FILE:gtarun> --interp ${exe}) && b=$($<TARGET_FILE:gtarun> ${exe}) && echo \"$a / $b\" && test \"$a\" = \"$b\"")
+endforeach()

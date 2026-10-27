@@ -38,6 +38,10 @@ typedef struct Ctx {
     uint16_t fpu_cw;
     uint8_t fpu_valid; // bit i set when physical register i is not empty
     uint8_t pad2[7];
+    // SSE state, only touched by the interpreter fallback so far.
+    uint8_t xmm[8][16];
+    uint32_t mxcsr;
+    uint32_t pad3[3];
 } Ctx;
 
 // Translated code signature: void f(Ctx *ctx, uint8_t *mem), where guest address a lives at mem + a.

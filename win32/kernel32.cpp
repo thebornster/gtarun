@@ -1,0 +1,1328 @@
+#include "win32.h"
+
+#include "dispatch.h"
+#include "heap.h"
+#include "modules.h"
+#include "objects.h"
+#include "vfs.h"
+
+#include <dirent.h>
+#include <fcntl.h>
+#include <fnmatch.h>
+#include <mach/mach_time.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <cstdarg>
+#include <cstring>
+#include <ctime>
+#include <functional>
+#include <map>
+#include <mutex>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+namespace w32 {
+
+using namespace rt;
+
+// --- shared helpers --------------------------------------------------------------------------------
+
+bool log_enabled() {
+    static bool on = getenv("W32_LOG") != nullptr;
+    return on;
+}
+
+void log(const char *fmt, ...) {
+    if (!log_enabled())
+        return;
+    va_list ap;
+    va_start(ap, fmt);
+    std::fprintf(stderr, "[w32] ");
+    std::vfprintf(stderr, fmt, ap);
+    std::fprintf(stderr, "\n");
+    va_end(ap);
+}
+
+uint32_t put_str(uint32_t dst, uint32_t n, const std::string &s) {
+    if (s.size() + 1 > n)
+        return uint32_t(s.size() + 1);
+    std::memcpy(ptr(dst), s.c_str(), s.size() + 1);
+    return uint32_t(s.size());
+}
+
+std::string get_wstr(uint32_t src) {
+    std::string s;
+    if (!src)
+        return s;
+    for (uint32_t a = src;; a += 2) {
+        uint16_t ch = rd16(a);
+        if (!ch)
+            break;
+        s += ch < 256 ? char(ch) : '?';
+    }
+    return s;
+}
+
+uint32_t put_wstr(uint32_t dst, uint32_t n, const std::string &s) {
+    if (s.size() + 1 > n)
+        return uint32_t(s.size() + 1);
+    for (size_t i = 0; i <= s.size(); i++)
+        wr16(dst + 2 * uint32_t(i), uint8_t(s.c_str()[i]));
+    return uint32_t(s.size());
+}
+
+namespace {
+
+constexpr uint32_t kInvalidHandle = 0xFFFFFFFF;
+
+uint32_t ok(bool b) { return b ? 1 : 0; }
+
+// --- files -----------------------------------------------------------------------------------------
+
+struct KFile : KObject {
+    int fd = -1;
+    std::string path;
+    bool is_std = false;
+    const char *type() const override { return "file"; }
+    ~KFile() override {
+        if (fd >= 0 && !is_std)
+            close(fd);
+    }
+};
+
+struct KFind : KObject {
+    std::vector<std::string> names;
+    std::string dir;
+    size_t next = 0;
+    const char *type() const override { return "find"; }
+};
+
+struct KMapping : KObject {
+    std::shared_ptr<KFile> file;
+    uint32_t size = 0;
+    const char *type() const override { return "mapping"; }
+};
+
+uint32_t g_std[3];
+
+uint32_t errno_to_win(int e) {
+    switch (e) {
+    case ENOENT: return ERROR_FILE_NOT_FOUND;
+    case ENOTDIR: return ERROR_PATH_NOT_FOUND;
+    case EACCES:
+    case EPERM: return ERROR_ACCESS_DENIED;
+    case EEXIST: return ERROR_FILE_EXISTS;
+    default: return ERROR_ACCESS_DENIED;
+    }
+}
+
+uint32_t create_file(const std::string &win, uint32_t access, uint32_t disp) {
+    std::string host = vfs_host(win);
+    int flags = (access & 0x40000000) ? ((access & 0x80000000) ? O_RDWR : O_WRONLY) : O_RDONLY;
+    struct stat st;
+    bool exists = stat(host.c_str(), &st) == 0;
+    switch (disp) {
+    case 1: flags |= O_CREAT | O_EXCL; break;   // CREATE_NEW
+    case 2: flags |= O_CREAT | O_TRUNC; break;  // CREATE_ALWAYS
+    case 3: break;                              // OPEN_EXISTING
+    case 4: flags |= O_CREAT; break;            // OPEN_ALWAYS
+    case 5: flags |= O_TRUNC; break;            // TRUNCATE_EXISTING
+    default: set_last_error(ERROR_INVALID_PARAMETER); return kInvalidHandle;
+    }
+    if (exists && S_ISDIR(st.st_mode))
+        flags = O_RDONLY;
+    int fd = open(host.c_str(), flags, 0644);
+    log("CreateFile %s -> %s (%s)", win.c_str(), host.c_str(), fd >= 0 ? "ok" : strerror(errno));
+    if (fd < 0) {
+        set_last_error(errno_to_win(errno));
+        return kInvalidHandle;
+    }
+    auto f = std::make_shared<KFile>();
+    f->fd = fd;
+    f->path = host;
+    set_last_error(exists && (disp == 2 || disp == 4) ? ERROR_ALREADY_EXISTS : 0);
+    return handle_new(f);
+}
+
+std::shared_ptr<KFile> file(uint32_t h) {
+    auto f = handle_as<KFile>(h);
+    if (!f)
+        set_last_error(ERROR_INVALID_HANDLE);
+    return f;
+}
+
+void signal_event(uint32_t h) {
+    if (auto e = handle_as<KEvent>(h))
+        signal_with([&] { e->state = true; });
+}
+
+W32(CreateFileA) { return create_file(cstr(a[0]), a[1], a[4]); }
+W32(CreateFileW) { return create_file(get_wstr(a[0]), a[1], a[4]); }
+
+W32(ReadFile) {
+    auto f = file(a[0]);
+    if (!f)
+        return 0;
+    uint32_t ovl = a[4];
+    ssize_t n;
+    if (ovl) {
+        off_t off = off_t(rd32(ovl + 8)) | (off_t(rd32(ovl + 12)) << 32);
+        n = pread(f->fd, ptr(a[1]), a[2], off);
+    } else {
+        n = read(f->fd, ptr(a[1]), a[2]);
+    }
+    if (n < 0) {
+        set_last_error(errno_to_win(errno));
+        return 0;
+    }
+    if (a[3])
+        wr32(a[3], uint32_t(n));
+    if (ovl) {
+        wr32(ovl + 0, 0);
+        wr32(ovl + 4, uint32_t(n));
+        if (rd32(ovl + 16))
+            signal_event(rd32(ovl + 16));
+    }
+    return 1;
+}
+
+W32(WriteFile) {
+    auto f = file(a[0]);
+    if (!f)
+        return 0;
+    uint32_t ovl = a[4];
+    ssize_t n;
+    if (ovl) {
+        off_t off = off_t(rd32(ovl + 8)) | (off_t(rd32(ovl + 12)) << 32);
+        n = pwrite(f->fd, ptr(a[1]), a[2], off);
+    } else {
+        n = write(f->fd, ptr(a[1]), a[2]);
+    }
+    if (n < 0) {
+        set_last_error(errno_to_win(errno));
+        return 0;
+    }
+    if (a[3])
+        wr32(a[3], uint32_t(n));
+    if (ovl) {
+        wr32(ovl + 0, 0);
+        wr32(ovl + 4, uint32_t(n));
+        if (rd32(ovl + 16))
+            signal_event(rd32(ovl + 16));
+    }
+    return 1;
+}
+
+W32(GetOverlappedResult) {
+    if (a[2])
+        wr32(a[2], rd32(a[1] + 4));
+    return 1;
+}
+
+W32(SetFilePointer) {
+    auto f = file(a[0]);
+    if (!f)
+        return 0xFFFFFFFF;
+    off_t off = a[2] ? off_t((uint64_t(rd32(a[2])) << 32) | a[1]) : off_t(int32_t(a[1]));
+    off_t r = lseek(f->fd, off, a[3] == 0 ? SEEK_SET : a[3] == 1 ? SEEK_CUR : SEEK_END);
+    if (r < 0) {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0xFFFFFFFF;
+    }
+    if (a[2])
+        wr32(a[2], uint32_t(uint64_t(r) >> 32));
+    set_last_error(0);
+    return uint32_t(r);
+}
+
+W32(GetFileSize) {
+    auto f = file(a[0]);
+    struct stat st;
+    if (!f || fstat(f->fd, &st) != 0)
+        return 0xFFFFFFFF;
+    if (a[1])
+        wr32(a[1], uint32_t(uint64_t(st.st_size) >> 32));
+    return uint32_t(st.st_size);
+}
+
+W32(GetFileType) {
+    auto f = file(a[0]);
+    if (!f)
+        return 0;
+    return f->is_std ? 2 : 1; // FILE_TYPE_CHAR : FILE_TYPE_DISK
+}
+
+W32(FlushFileBuffers) { return 1; }
+
+W32(SetEndOfFile) {
+    auto f = file(a[0]);
+    if (!f)
+        return 0;
+    return ok(ftruncate(f->fd, lseek(f->fd, 0, SEEK_CUR)) == 0);
+}
+
+W32(CloseHandle) {
+    if (a[0] == g_std[0] || a[0] == g_std[1] || a[0] == g_std[2])
+        return 1;
+    if (!handle_close(a[0])) {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    return 1;
+}
+
+W32(GetStdHandle) {
+    int i = a[0] == 0xFFFFFFF6 ? 0 : a[0] == 0xFFFFFFF5 ? 1 : a[0] == 0xFFFFFFF4 ? 2 : -1;
+    return i < 0 ? kInvalidHandle : g_std[i];
+}
+
+W32(SetStdHandle) { return 1; }
+W32(SetHandleCount) { return a[0]; }
+
+W32(DeleteFileA) {
+    log("DeleteFile %s", cstr(a[0]));
+    if (unlink(vfs_host(cstr(a[0])).c_str()) != 0) {
+        set_last_error(errno_to_win(errno));
+        return 0;
+    }
+    return 1;
+}
+
+W32(CreateDirectoryA) {
+    if (mkdir(vfs_host(cstr(a[0])).c_str(), 0755) != 0) {
+        set_last_error(errno == EEXIST ? ERROR_ALREADY_EXISTS : errno_to_win(errno));
+        return 0;
+    }
+    return 1;
+}
+
+W32(GetFileAttributesA) {
+    struct stat st;
+    std::string host = vfs_host(cstr(a[0]));
+    if (stat(host.c_str(), &st) != 0) {
+        log("GetFileAttributes %s: missing", cstr(a[0]));
+        set_last_error(ERROR_FILE_NOT_FOUND);
+        return 0xFFFFFFFF;
+    }
+    return S_ISDIR(st.st_mode) ? 0x10 : 0x80;
+}
+
+void fill_find(uint32_t d, const std::string &dir, const std::string &name) {
+    std::memset(ptr(d), 0, 320);
+    struct stat st = {};
+    stat((dir + "/" + name).c_str(), &st);
+    wr32(d + 0, S_ISDIR(st.st_mode) ? 0x10 : 0x80);
+    uint64_t ft = uint64_t(st.st_mtime) * 10000000ull + 116444736000000000ull;
+    for (uint32_t o : {4u, 12u, 20u}) {
+        wr32(d + o, uint32_t(ft));
+        wr32(d + o + 4, uint32_t(ft >> 32));
+    }
+    wr32(d + 28, uint32_t(uint64_t(st.st_size) >> 32));
+    wr32(d + 32, uint32_t(st.st_size));
+    std::strncpy(reinterpret_cast<char *>(ptr(d + 44)), name.c_str(), 259);
+}
+
+W32(FindFirstFileA) {
+    std::string pat = vfs_full(cstr(a[0]));
+    size_t s = pat.find_last_of('\\');
+    std::string dir_win = pat.substr(0, s), glob = pat.substr(s + 1);
+    if (dir_win.size() == 2)
+        dir_win += "\\";
+    auto f = std::make_shared<KFind>();
+    f->dir = vfs_host(dir_win);
+    if (glob == "*.*")
+        glob = "*";
+    if (DIR *dp = opendir(f->dir.c_str())) {
+        while (dirent *e = readdir(dp))
+            if (fnmatch(glob.c_str(), e->d_name, FNM_CASEFOLD) == 0)
+                f->names.push_back(e->d_name);
+        closedir(dp);
+    }
+    log("FindFirstFile %s: %zu matches", pat.c_str(), f->names.size());
+    if (f->names.empty()) {
+        set_last_error(ERROR_FILE_NOT_FOUND);
+        return kInvalidHandle;
+    }
+    fill_find(a[1], f->dir, f->names[0]);
+    f->next = 1;
+    return handle_new(f);
+}
+
+W32(FindNextFileA) {
+    auto f = handle_as<KFind>(a[0]);
+    if (!f || f->next >= f->names.size()) {
+        set_last_error(ERROR_NO_MORE_FILES);
+        return 0;
+    }
+    fill_find(a[1], f->dir, f->names[f->next++]);
+    return 1;
+}
+
+W32(FindClose) { return ok(handle_close(a[0])); }
+
+W32(GetFullPathNameA) {
+    std::string full = vfs_full(cstr(a[0]));
+    uint32_t r = put_str(a[2], a[1], full);
+    if (r < a[1] && a[3]) {
+        size_t s = full.find_last_of('\\');
+        wr32(a[3], a[2] + uint32_t(s + 1));
+    }
+    return r;
+}
+
+W32(GetCurrentDirectoryA) { return put_str(a[1], a[0], vfs_cwd()); }
+W32(SetCurrentDirectoryA) {
+    log("SetCurrentDirectory %s", cstr(a[0]));
+    return ok(vfs_chdir(cstr(a[0])));
+}
+
+W32(GetDiskFreeSpaceA) {
+    if (a[1]) wr32(a[1], 8);
+    if (a[2]) wr32(a[2], 512);
+    if (a[3]) wr32(a[3], 0x00400000);
+    if (a[4]) wr32(a[4], 0x00800000);
+    return 1;
+}
+
+W32(GetVolumeInformationA) {
+    log("GetVolumeInformation %s", cstr(a[0]) ? cstr(a[0]) : "(null)");
+    if (a[1]) put_str(a[1], a[2], "LOCAL");
+    if (a[3]) wr32(a[3], 0x12345678);
+    if (a[4]) wr32(a[4], 255);
+    if (a[5]) wr32(a[5], 0x3);
+    if (a[6]) put_str(a[6], a[7], "NTFS");
+    return 1;
+}
+
+W32(GetDriveTypeA) {
+    const char *r = cstr(a[0]);
+    log("GetDriveType %s", r ? r : "(null)");
+    return !r || std::toupper((unsigned char)r[0]) == 'C' ? 3 : 1;
+}
+
+W32(GetLogicalDriveStringsA) {
+    static const char drives[] = "C:\\\0";
+    if (a[0] < sizeof(drives))
+        return sizeof(drives);
+    std::memcpy(ptr(a[1]), drives, sizeof(drives));
+    return sizeof(drives) - 1;
+}
+
+W32(GetSystemDirectoryA) { return put_str(a[0], a[1], "C:\\WINDOWS\\system32"); }
+
+W32(CreateFileMappingA) {
+    auto f = file(a[0]);
+    if (!f)
+        return 0;
+    auto m = std::make_shared<KMapping>();
+    m->file = f;
+    struct stat st;
+    fstat(f->fd, &st);
+    m->size = a[4] ? a[4] : uint32_t(st.st_size);
+    return handle_new(m);
+}
+
+W32(MapViewOfFile) {
+    auto m = handle_as<KMapping>(a[0]);
+    if (!m)
+        return 0;
+    uint32_t off = a[2], n = a[3] ? a[3] : m->size - off;
+    uint32_t p = vm_alloc(0, n, true, P_R | P_W, "view");
+    if (p)
+        pread(m->file->fd, ptr(p), n, off);
+    return p;
+}
+
+W32(UnmapViewOfFile) { return ok(vm_free(a[0])); }
+
+// --- memory ----------------------------------------------------------------------------------------
+
+W32(VirtualAlloc) {
+    uint32_t addr = a[0], size = a[1], type = a[2];
+    if (addr) {
+        if (const Region *r = vm_query(addr)) {
+            if (addr + uint64_t(size) <= uint64_t(r->base) + r->size)
+                return addr & ~(kPage - 1); // commit inside an existing reservation
+        }
+    }
+    uint32_t p = vm_alloc(addr, size, type & 0x1000, P_R | P_W | P_X, "virtualalloc");
+    if (!p)
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+    return p;
+}
+
+W32(VirtualFree) {
+    if (a[2] & 0x8000)
+        return ok(vm_free(a[0]));
+    return 1; // decommit keeps the pages
+}
+
+W32(VirtualProtect) {
+    if (a[3])
+        wr32(a[3], 0x40);
+    return 1;
+}
+
+W32(VirtualQuery) {
+    uint32_t addr = a[0], mbi = a[1];
+    std::memset(ptr(mbi), 0, 28);
+    uint32_t page = addr & ~(kPage - 1);
+    if (const Region *r = vm_query(addr)) {
+        bool image = module_at(addr) != nullptr;
+        wr32(mbi + 0, page);
+        wr32(mbi + 4, r->base);
+        wr32(mbi + 8, 0x40);
+        wr32(mbi + 12, r->base + r->size - page);
+        wr32(mbi + 16, 0x1000);
+        wr32(mbi + 20, 0x40);
+        wr32(mbi + 24, image ? 0x1000000 : 0x20000);
+    } else {
+        wr32(mbi + 0, page);
+        wr32(mbi + 12, kPage);
+        wr32(mbi + 16, 0x10000);
+        wr32(mbi + 20, 0x01);
+    }
+    return 28;
+}
+
+W32(IsBadPtr) { return ok(a[0] < kGranule || !vm_query(a[0])); }
+
+W32(GetProcessHeap) { return 0x00130000; }
+W32(IsDebuggerPresent) { return 0; }
+
+W32(HeapCreate) {
+    static std::atomic<uint32_t> next{0x00140000};
+    return next.fetch_add(0x10000);
+}
+W32(HeapDestroy) { return 1; }
+W32(HeapAlloc) { return heap_alloc(a[2], a[1] & 0x8); }
+W32(HeapReAlloc) { return heap_realloc(a[2], a[3], a[1] & 0x8); }
+W32(HeapFree) { return ok(heap_free(a[2])); }
+W32(HeapSize) { return heap_size(a[2]); }
+W32(LocalAlloc) { return heap_alloc(a[1], a[0] & 0x40); }
+W32(LocalFree) {
+    heap_free(a[0]);
+    return 0;
+}
+
+W32(GlobalMemoryStatus) {
+    uint32_t p = a[0];
+    wr32(p + 0, 32);
+    wr32(p + 4, 30);
+    wr32(p + 8, 0x7FFF0000);  // total physical, kept below 2 GB for 2004-era signed arithmetic
+    wr32(p + 12, 0x60000000); // available physical
+    wr32(p + 16, 0x7FFF0000);
+    wr32(p + 20, 0x60000000);
+    wr32(p + 24, 0x7FFE0000);
+    wr32(p + 28, 0x60000000);
+    return 0;
+}
+
+// --- process, modules, environment -----------------------------------------------------------------
+
+uint32_t g_exe_base;
+uint32_t g_cmdline, g_env_a, g_env_w;
+
+uint32_t guest_string(const std::string &s) {
+    uint32_t p = heap_alloc(uint32_t(s.size() + 1), true);
+    std::memcpy(ptr(p), s.c_str(), s.size() + 1);
+    return p;
+}
+
+W32(GetCommandLineA) { return g_cmdline; }
+W32(GetEnvironmentStrings) { return g_env_a; }
+W32(GetEnvironmentStringsW) { return g_env_w; }
+W32(FreeEnvironmentStrings) { return 1; }
+W32(SetEnvironmentVariableA) { return 1; }
+
+W32(GetStartupInfoA) {
+    std::memset(ptr(a[0]), 0, 68);
+    wr32(a[0], 68);
+    return 0;
+}
+
+W32(GetVersionExA) {
+    uint32_t p = a[0];
+    wr32(p + 4, 5);
+    wr32(p + 8, 1);
+    wr32(p + 12, 2600);
+    wr32(p + 16, 2);
+    std::strcpy(reinterpret_cast<char *>(ptr(p + 20)), "Service Pack 2");
+    return 1;
+}
+
+W32(GetVersion) { return 0x0A280105; } // XP SP2: build 2600, version 5.1
+
+W32(GetSystemInfo) {
+    uint32_t p = a[0];
+    std::memset(ptr(p), 0, 36);
+    wr32(p + 4, kPage);
+    wr32(p + 8, kGranule);
+    wr32(p + 12, 0x7FFEFFFF);
+    wr32(p + 16, 3);
+    wr32(p + 20, 2);
+    wr32(p + 24, 586);
+    wr32(p + 28, kGranule);
+    wr16(p + 32, 6);
+    return 0;
+}
+
+W32(IsProcessorFeaturePresent) { return 0; }
+
+Module *module_for_handle(uint32_t h) {
+    if (!h)
+        return module_at(g_exe_base);
+    Module *m = module_at(h);
+    return m && m->base == h ? m : nullptr;
+}
+
+W32(GetModuleHandleA) {
+    if (!a[0])
+        return g_exe_base;
+    std::string name = cstr(a[0]);
+    Module *m = find_module(name);
+    if (!m && hle_is_native_dll(lower(name).find('.') == std::string::npos ? lower(name) + ".dll" : lower(name)))
+        m = load_library(name);
+    log("GetModuleHandle %s -> %08x", name.c_str(), m ? m->base : 0);
+    if (!m) {
+        set_last_error(126);
+        return 0;
+    }
+    return m->base;
+}
+
+W32(GetModuleFileNameA) {
+    Module *m = module_for_handle(a[0]);
+    if (!m)
+        return 0;
+    std::string p = std::string(kGameDirWin) + "\\" + m->name;
+    if (m == module_at(g_exe_base))
+        p = std::string(kGameDirWin) + "\\gta_sa.exe";
+    uint32_t r = put_str(a[1], a[2], p);
+    if (r >= a[2]) { // truncate like Windows
+        std::memcpy(ptr(a[1]), p.c_str(), a[2]);
+        if (a[2])
+            ptr(a[1])[a[2] - 1] = 0;
+        return a[2];
+    }
+    return r;
+}
+
+W32(LoadLibraryA) {
+    std::string name = cstr(a[0]);
+    Module *m = load_library(name);
+    log("LoadLibrary %s -> %08x", name.c_str(), m ? m->base : 0);
+    if (!m) {
+        set_last_error(126);
+        return 0;
+    }
+    run_dll_inits();
+    return m->base;
+}
+
+W32(FreeLibrary) { return 1; }
+
+W32(GetProcAddress) {
+    Module *m = module_for_handle(a[0]);
+    if (!m)
+        return 0;
+    uint32_t r = a[1] < 0x10000 ? get_proc_ordinal(*m, uint16_t(a[1])) : get_proc(*m, cstr(a[1]));
+    log("GetProcAddress %s!%s -> %08x", m->name.c_str(), a[1] < 0x10000 ? "#" : cstr(a[1]), r);
+    if (!r)
+        set_last_error(127);
+    return r;
+}
+
+W32(GetCurrentProcess) { return kCurrentProcess; }
+W32(GetCurrentProcessId) { return kPid; }
+W32(GetCurrentThread) { return kCurrentThread; }
+W32(GetCurrentThreadId) { return thread_current()->id; }
+
+[[noreturn]] void exit_process(uint32_t code) {
+    std::fflush(stdout);
+    std::fflush(stderr);
+    std::fprintf(stderr, "process exit %u\n", code);
+    _exit(int(code));
+}
+
+W32(ExitProcess) { exit_process(a[0]); }
+W32(TerminateProcess) { exit_process(a[1]); }
+W32(FatalAppExitA) {
+    std::fprintf(stderr, "FatalAppExit: %s\n", cstr(a[1]));
+    exit_process(1);
+}
+
+W32(SetErrorMode) { return 0; }
+W32(SetConsoleCtrlHandler) { return 1; }
+W32(OutputDebugStringA) {
+    std::fprintf(stderr, "[debug] %s", cstr(a[0]));
+    return 0;
+}
+
+uint32_t g_top_filter;
+W32(SetUnhandledExceptionFilter) {
+    uint32_t prev = g_top_filter;
+    g_top_filter = a[0];
+    return prev;
+}
+W32(UnhandledExceptionFilter) { return 0; }
+
+W32(RaiseException) {
+    std::fprintf(stderr, "RaiseException code=%08x flags=%x from %08x\n", a[0], a[1], rd32(c.gpr[R_ESP]));
+    exit_process(0xE0000000);
+}
+
+// Pops SEH frames down to the target frame. Termination handlers of the popped frames are not run yet.
+W32(RtlUnwind) {
+    uint32_t teb = c.fs_base;
+    if (a[0])
+        wr32(teb + TEB_SEH, a[0]);
+    return a[3];
+}
+
+W32(GetLastError) { return teb_last_error(); }
+W32(SetLastError) {
+    set_last_error(a[0]);
+    return 0;
+}
+
+// --- threads and synchronization --------------------------------------------------------------------
+
+W32(CreateThread) {
+    GuestThread *t = thread_spawn(a[2], a[3], a[1], a[4] & 4);
+    log("CreateThread start=%08x param=%08x -> tid %x", a[2], a[3], t->id);
+    if (a[5])
+        wr32(a[5], t->id);
+    return handle_new(std::make_shared<KThread>(t));
+}
+
+GuestThread *thread_of(uint32_t h) {
+    if (h == kCurrentThread)
+        return thread_current();
+    auto t = handle_as<KThread>(h);
+    return t ? t->t : nullptr;
+}
+
+W32(ResumeThread) {
+    GuestThread *t = thread_of(a[0]);
+    return t ? uint32_t(thread_resume(t)) : 0xFFFFFFFF;
+}
+W32(SuspendThread) {
+    GuestThread *t = thread_of(a[0]);
+    return t ? uint32_t(thread_suspend(t)) : 0xFFFFFFFF;
+}
+W32(SetThreadPriority) { return 1; }
+W32(GetThreadPriority) { return 0; }
+W32(TerminateThread) {
+    log("TerminateThread %x ignored", a[0]);
+    return 1;
+}
+
+W32(Sleep) {
+    if (a[0] == 0)
+        std::this_thread::yield();
+    else
+        std::this_thread::sleep_for(std::chrono::milliseconds(a[0]));
+    return 0;
+}
+
+W32(WaitForSingleObject) { return wait_objects({handle_get(a[0])}, false, a[1]); }
+
+W32(CreateEventA) {
+    auto e = std::make_shared<KEvent>();
+    e->manual = a[1];
+    e->state = a[2];
+    set_last_error(0);
+    return handle_new(e);
+}
+W32(SetEvent) {
+    auto e = handle_as<KEvent>(a[0]);
+    if (!e)
+        return 0;
+    signal_with([&] { e->state = true; });
+    return 1;
+}
+W32(ResetEvent) {
+    auto e = handle_as<KEvent>(a[0]);
+    if (!e)
+        return 0;
+    signal_with([&] { e->state = false; });
+    return 1;
+}
+
+W32(CreateSemaphoreA) {
+    auto s = std::make_shared<KSemaphore>();
+    s->count = int32_t(a[1]);
+    s->max = int32_t(a[2]);
+    set_last_error(0);
+    return handle_new(s);
+}
+W32(ReleaseSemaphore) {
+    auto s = handle_as<KSemaphore>(a[0]);
+    if (!s)
+        return 0;
+    bool good = true;
+    signal_with([&] {
+        if (a[2])
+            wr32(a[2], uint32_t(s->count));
+        if (s->count + int32_t(a[1]) > s->max)
+            good = false;
+        else
+            s->count += int32_t(a[1]);
+    });
+    return ok(good);
+}
+
+W32(CreateMutexA) {
+    auto m = std::make_shared<KMutex>();
+    if (a[1])
+        m->acquire(thread_current());
+    set_last_error(0);
+    return handle_new(m);
+}
+W32(ReleaseMutex) {
+    auto m = handle_as<KMutex>(a[0]);
+    if (!m)
+        return 0;
+    bool good = true;
+    signal_with([&] {
+        if (m->owner != thread_current() || !m->recursion)
+            good = false;
+        else if (--m->recursion == 0)
+            m->owner = nullptr;
+    });
+    return ok(good);
+}
+
+// CRITICAL_SECTION lives in guest memory; the lock itself is a host mutex keyed by its address.
+std::mutex g_cs_m;
+std::unordered_map<uint32_t, std::unique_ptr<std::recursive_mutex>> g_cs;
+
+std::recursive_mutex &cs(uint32_t a) {
+    std::lock_guard<std::mutex> l(g_cs_m);
+    auto &p = g_cs[a];
+    if (!p)
+        p = std::make_unique<std::recursive_mutex>();
+    return *p;
+}
+
+W32(InitializeCriticalSection) {
+    std::memset(ptr(a[0]), 0, 24);
+    wr32(a[0] + 4, 0xFFFFFFFF);
+    cs(a[0]);
+    return 0;
+}
+W32(InitializeCriticalSectionAndSpinCount) {
+    InitializeCriticalSection(c, a);
+    return 1;
+}
+W32(DeleteCriticalSection) { return 0; }
+W32(EnterCriticalSection) {
+    cs(a[0]).lock();
+    wr32(a[0] + 8, rd32(a[0] + 8) + 1);
+    wr32(a[0] + 12, thread_current()->id);
+    return 0;
+}
+W32(LeaveCriticalSection) {
+    uint32_t n = rd32(a[0] + 8) - 1;
+    wr32(a[0] + 8, n);
+    if (!n)
+        wr32(a[0] + 12, 0);
+    cs(a[0]).unlock();
+    return 0;
+}
+
+W32(InterlockedIncrement) { return __atomic_add_fetch(reinterpret_cast<uint32_t *>(ptr(a[0])), 1, __ATOMIC_SEQ_CST); }
+W32(InterlockedDecrement) { return __atomic_sub_fetch(reinterpret_cast<uint32_t *>(ptr(a[0])), 1, __ATOMIC_SEQ_CST); }
+W32(InterlockedExchange) {
+    return __atomic_exchange_n(reinterpret_cast<uint32_t *>(ptr(a[0])), a[1], __ATOMIC_SEQ_CST);
+}
+
+// TLS slots live in the TEB like on Windows, so fs:-relative reads by guest code also work.
+std::mutex g_tls_m;
+uint64_t g_tls_used;
+
+W32(TlsAlloc) {
+    std::lock_guard<std::mutex> l(g_tls_m);
+    for (int i = 0; i < kTlsSlots; i++)
+        if (!(g_tls_used & (1ull << i))) {
+            g_tls_used |= 1ull << i;
+            return uint32_t(i);
+        }
+    return 0xFFFFFFFF;
+}
+W32(TlsFree) {
+    std::lock_guard<std::mutex> l(g_tls_m);
+    g_tls_used &= ~(1ull << (a[0] & 63));
+    return 1;
+}
+W32(TlsGetValue) {
+    set_last_error(0);
+    return a[0] < kTlsSlots ? rd32(c.fs_base + TEB_TLS_SLOTS + 4 * a[0]) : 0;
+}
+W32(TlsSetValue) {
+    if (a[0] >= kTlsSlots)
+        return 0;
+    wr32(c.fs_base + TEB_TLS_SLOTS + 4 * a[0], a[1]);
+    return 1;
+}
+
+// --- time ------------------------------------------------------------------------------------------
+
+uint64_t now_ns() {
+    static mach_timebase_info_data_t tb = [] {
+        mach_timebase_info_data_t t;
+        mach_timebase_info(&t);
+        return t;
+    }();
+    return mach_absolute_time() * tb.numer / tb.denom;
+}
+
+W32(GetTickCount) { return uint32_t(now_ns() / 1000000) + 10000000; }
+W32(QueryPerformanceFrequency) {
+    wr32(a[0], 10000000);
+    wr32(a[0] + 4, 0);
+    return 1;
+}
+W32(QueryPerformanceCounter) {
+    uint64_t t = now_ns() / 100;
+    wr32(a[0], uint32_t(t));
+    wr32(a[0] + 4, uint32_t(t >> 32));
+    return 1;
+}
+
+void put_systemtime(uint32_t p, const std::tm &t, int ms) {
+    const int v[8] = {t.tm_year + 1900, t.tm_mon + 1, t.tm_wday, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec, ms};
+    for (int i = 0; i < 8; i++)
+        wr16(p + 2 * i, uint16_t(v[i]));
+}
+
+W32(GetLocalTime) {
+    timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    std::tm t;
+    localtime_r(&ts.tv_sec, &t);
+    put_systemtime(a[0], t, int(ts.tv_nsec / 1000000));
+    return 0;
+}
+
+W32(GetSystemTimeAsFileTime) {
+    timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    uint64_t ft = uint64_t(ts.tv_sec) * 10000000ull + uint64_t(ts.tv_nsec) / 100 + 116444736000000000ull;
+    wr32(a[0], uint32_t(ft));
+    wr32(a[0] + 4, uint32_t(ft >> 32));
+    return 0;
+}
+
+W32(GetTimeZoneInformation) {
+    std::memset(ptr(a[0]), 0, 172);
+    return 0;
+}
+
+std::tm read_systemtime(uint32_t p) {
+    std::tm t = {};
+    if (p) {
+        t.tm_year = rd16(p) - 1900;
+        t.tm_mon = rd16(p + 2) - 1;
+        t.tm_wday = rd16(p + 4);
+        t.tm_mday = rd16(p + 6);
+        t.tm_hour = rd16(p + 8);
+        t.tm_min = rd16(p + 10);
+        t.tm_sec = rd16(p + 12);
+    } else {
+        time_t now = time(nullptr);
+        localtime_r(&now, &t);
+    }
+    return t;
+}
+
+W32(GetDateFormatA) {
+    std::tm t = read_systemtime(a[2]);
+    char buf[64];
+    std::strftime(buf, sizeof(buf), "%m/%d/%y", &t);
+    uint32_t n = uint32_t(std::strlen(buf)) + 1;
+    if (!a[5])
+        return n;
+    return put_str(a[4], a[5], buf) + 1;
+}
+
+W32(GetTimeFormatA) {
+    std::tm t = read_systemtime(a[2]);
+    char buf[64];
+    std::strftime(buf, sizeof(buf), "%I:%M:%S %p", &t);
+    uint32_t n = uint32_t(std::strlen(buf)) + 1;
+    if (!a[5])
+        return n;
+    return put_str(a[4], a[5], buf) + 1;
+}
+
+// --- locale and strings ----------------------------------------------------------------------------
+
+W32(GetACP) { return 1252; }
+W32(GetOEMCP) { return 437; }
+W32(IsValidCodePage) { return 1; }
+W32(IsValidLocale) { return 1; }
+W32(EnumSystemLocalesA) { return 1; }
+W32(GetUserDefaultLCID) { return 0x409; }
+
+W32(GetCPInfo) {
+    std::memset(ptr(a[1]), 0, 20);
+    wr32(a[1], 1);
+    ptr(a[1])[4] = '?';
+    return 1;
+}
+
+const char *locale_value(uint32_t type) {
+    switch (type & 0xFFFF) {
+    case 0x0001: return "0409";
+    case 0x0003: return "ENU";
+    case 0x0007: return "USA";
+    case 0x000B: return "437";
+    case 0x000E: return ".";
+    case 0x000F: return ",";
+    case 0x0010: return "3;0";
+    case 0x0014: return "$";
+    case 0x1001: return "English";
+    case 0x1002: return "United States";
+    case 0x1004: return "1252";
+    default: return nullptr;
+    }
+}
+
+W32(GetLocaleInfoA) {
+    const char *v = locale_value(a[1]);
+    if (!v) {
+        log("GetLocaleInfoA %x unknown", a[1]);
+        return 0;
+    }
+    if (!a[3])
+        return uint32_t(std::strlen(v) + 1);
+    uint32_t r = put_str(a[2], a[3], v);
+    return r < a[3] ? r + 1 : 0;
+}
+
+W32(GetLocaleInfoW) {
+    const char *v = locale_value(a[1]);
+    if (!v) {
+        log("GetLocaleInfoW %x unknown", a[1]);
+        return 0;
+    }
+    if (!a[3])
+        return uint32_t(std::strlen(v) + 1);
+    uint32_t r = put_wstr(a[2], a[3], v);
+    return r < a[3] ? r + 1 : 0;
+}
+
+uint16_t ctype1(uint32_t ch) {
+    uint16_t t = 0;
+    if (ch < 128) {
+        if (std::isupper(int(ch))) t |= 0x1;
+        if (std::islower(int(ch))) t |= 0x2;
+        if (std::isdigit(int(ch))) t |= 0x4;
+        if (std::isspace(int(ch))) t |= 0x8;
+        if (std::ispunct(int(ch))) t |= 0x10;
+        if (std::iscntrl(int(ch))) t |= 0x20;
+        if (ch == ' ' || ch == '\t') t |= 0x40;
+        if (std::isxdigit(int(ch))) t |= 0x80;
+        if (std::isalpha(int(ch))) t |= 0x100;
+    } else if (ch >= 0xC0 && ch <= 0xFF && ch != 0xD7 && ch != 0xF7) {
+        t = (ch <= 0xDE ? 0x1 : 0x2) | 0x100;
+    } else if (ch >= 0xA0) {
+        t = 0x10;
+    } else {
+        t = 0x20;
+    }
+    return t;
+}
+
+W32(GetStringTypeA) {
+    if (a[1] != 1)
+        return 0;
+    int n = int32_t(a[3]) < 0 ? int(std::strlen(cstr(a[2])) + 1) : int(a[3]);
+    for (int i = 0; i < n; i++)
+        wr16(a[4] + 2 * i, ctype1(ptr(a[2])[i]));
+    return 1;
+}
+
+W32(GetStringTypeW) {
+    if (a[0] != 1)
+        return 0;
+    int n = int(a[2]);
+    if (n < 0)
+        for (n = 0; rd16(a[1] + 2 * n); n++) {
+        }
+    for (int i = 0; i < n; i++)
+        wr16(a[3] + 2 * i, ctype1(rd16(a[1] + 2 * i)));
+    return 1;
+}
+
+uint32_t map_case(uint32_t flags, uint32_t ch) {
+    if (flags & 0x100)
+        return (ch < 128) ? uint32_t(std::tolower(int(ch))) : (ch >= 0xC0 && ch <= 0xDE && ch != 0xD7) ? ch + 32 : ch;
+    if (flags & 0x200)
+        return (ch < 128) ? uint32_t(std::toupper(int(ch))) : (ch >= 0xE0 && ch <= 0xFE && ch != 0xF7) ? ch - 32 : ch;
+    return ch;
+}
+
+W32(LCMapStringA) {
+    int n = int32_t(a[3]) < 0 ? int(std::strlen(cstr(a[2])) + 1) : int(a[3]);
+    if (!a[5])
+        return uint32_t(n);
+    if (int(a[5]) < n)
+        return 0;
+    for (int i = 0; i < n; i++)
+        ptr(a[4])[i] = uint8_t(map_case(a[1], ptr(a[2])[i]));
+    return uint32_t(n);
+}
+
+W32(LCMapStringW) {
+    int n = int(a[3]);
+    if (n < 0) {
+        for (n = 0; rd16(a[2] + 2 * n); n++) {
+        }
+        n++;
+    }
+    if (!a[5])
+        return uint32_t(n);
+    if (int(a[5]) < n)
+        return 0;
+    for (int i = 0; i < n; i++)
+        wr16(a[4] + 2 * i, uint16_t(map_case(a[1], rd16(a[2] + 2 * i))));
+    return uint32_t(n);
+}
+
+template <class Get> uint32_t compare(uint32_t flags, Get g1, int n1, Get g2, int n2) {
+    for (int i = 0;; i++) {
+        bool e1 = i >= n1, e2 = i >= n2;
+        if (e1 || e2)
+            return e1 && e2 ? 2 : e1 ? 1 : 3;
+        uint32_t c1 = g1(i), c2 = g2(i);
+        if (flags & 1) {
+            c1 = map_case(0x100, c1);
+            c2 = map_case(0x100, c2);
+        }
+        if (c1 != c2)
+            return c1 < c2 ? 1 : 3;
+    }
+}
+
+W32(CompareStringA) {
+    int n1 = int32_t(a[3]) < 0 ? int(std::strlen(cstr(a[2]))) : int(a[3]);
+    int n2 = int32_t(a[5]) < 0 ? int(std::strlen(cstr(a[4]))) : int(a[5]);
+    auto g1 = [&](int i) -> uint32_t { return ptr(a[2])[i]; };
+    auto g2 = [&](int i) -> uint32_t { return ptr(a[4])[i]; };
+    std::function<uint32_t(int)> f1 = g1, f2 = g2;
+    return compare(a[1], f1, n1, f2, n2);
+}
+
+W32(CompareStringW) {
+    auto wlen = [](uint32_t p) {
+        int n = 0;
+        while (rd16(p + 2 * n))
+            n++;
+        return n;
+    };
+    int n1 = int32_t(a[3]) < 0 ? wlen(a[2]) : int(a[3]);
+    int n2 = int32_t(a[5]) < 0 ? wlen(a[4]) : int(a[5]);
+    std::function<uint32_t(int)> f1 = [&](int i) -> uint32_t { return rd16(a[2] + 2 * i); };
+    std::function<uint32_t(int)> f2 = [&](int i) -> uint32_t { return rd16(a[4] + 2 * i); };
+    return compare(a[1], f1, n1, f2, n2);
+}
+
+W32(MultiByteToWideChar) {
+    int n = int32_t(a[3]) < 0 ? int(std::strlen(cstr(a[2])) + 1) : int(a[3]);
+    if (!a[5])
+        return uint32_t(n);
+    if (int(a[5]) < n) {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
+    for (int i = 0; i < n; i++)
+        wr16(a[4] + 2 * i, ptr(a[2])[i]);
+    return uint32_t(n);
+}
+
+W32(WideCharToMultiByte) {
+    int n = int(a[3]);
+    if (n < 0) {
+        for (n = 0; rd16(a[2] + 2 * n); n++) {
+        }
+        n++;
+    }
+    if (!a[5])
+        return uint32_t(n);
+    if (int(a[5]) < n) {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
+    for (int i = 0; i < n; i++) {
+        uint16_t ch = rd16(a[2] + 2 * i);
+        ptr(a[4])[i] = ch < 256 ? uint8_t(ch) : '?';
+    }
+    return uint32_t(n);
+}
+
+W32(lstrcpyA) {
+    std::strcpy(reinterpret_cast<char *>(ptr(a[0])), cstr(a[1]));
+    return a[0];
+}
+W32(lstrcatA) {
+    std::strcat(reinterpret_cast<char *>(ptr(a[0])), cstr(a[1]));
+    return a[0];
+}
+W32(lstrlenA) { return a[0] ? uint32_t(std::strlen(cstr(a[0]))) : 0; }
+W32(lstrcmpiA) {
+    int r = strcasecmp(cstr(a[0]), cstr(a[1]));
+    return uint32_t(r < 0 ? -1 : r > 0 ? 1 : 0);
+}
+
+// --- resources -------------------------------------------------------------------------------------
+
+// Finds the directory entry matching id (an integer resource or a guest string) and returns its target.
+uint32_t res_lookup(uint32_t root, uint32_t dir, uint32_t id, bool wide) {
+    uint16_t named = rd16(dir + 12), ids = rd16(dir + 14);
+    std::string want;
+    bool by_name = id >= 0x10000;
+    if (by_name) {
+        want = wide ? get_wstr(id) : cstr(id);
+        if (!want.empty() && want[0] == '#') {
+            id = uint32_t(std::atoi(want.c_str() + 1));
+            by_name = false;
+        }
+        for (auto &ch : want)
+            ch = char(std::toupper((unsigned char)ch));
+    }
+    for (uint32_t i = 0; i < uint32_t(named) + ids; i++) {
+        uint32_t e = dir + 16 + 8 * i, name = rd32(e), off = rd32(e + 4);
+        bool match;
+        if (name & 0x80000000) {
+            if (!by_name)
+                continue;
+            uint32_t s = root + (name & 0x7FFFFFFF);
+            uint16_t len = rd16(s);
+            std::string n;
+            for (uint16_t k = 0; k < len; k++)
+                n += char(std::toupper(rd16(s + 2 + 2 * k) & 0xFF));
+            match = n == want;
+        } else {
+            match = !by_name && name == id;
+        }
+        if (match)
+            return (root + (off & 0x7FFFFFFF)) | (off & 0x80000000);
+    }
+    return 0;
+}
+
+uint32_t find_resource(uint32_t h, uint32_t name, uint32_t type, bool wide) {
+    Module *m = module_for_handle(h);
+    if (!m || m->native)
+        return 0;
+    uint32_t hdr = m->base + rd32(m->base + 0x3C);
+    uint32_t rva = rd32(hdr + 0x88);
+    if (!rva)
+        return 0;
+    uint32_t root = m->base + rva;
+    uint32_t d1 = res_lookup(root, root, type, wide);
+    if (!(d1 & 0x80000000))
+        return 0;
+    uint32_t d2 = res_lookup(root, d1 & 0x7FFFFFFF, name, wide);
+    if (!(d2 & 0x80000000))
+        return 0;
+    uint32_t lang = d2 & 0x7FFFFFFF;
+    if (rd16(lang + 12) + rd16(lang + 14) == 0)
+        return 0;
+    uint32_t off = rd32(lang + 16 + 4);
+    return off & 0x80000000 ? 0 : root + off;
+}
+
+W32(FindResourceA) {
+    uint32_t r = find_resource(a[0], a[1], a[2], false);
+    log("FindResourceA %x %x -> %08x", a[1], a[2], r);
+    if (!r)
+        set_last_error(1814);
+    return r;
+}
+W32(FindResourceW) { return find_resource(a[0], a[1], a[2], true); }
+W32(LoadResource) {
+    Module *m = module_for_handle(a[0]);
+    return m && a[1] ? m->base + rd32(a[1]) : 0;
+}
+W32(LockResource) { return a[0]; }
+W32(SizeofResource) { return a[1] ? rd32(a[1] + 4) : 0; }
+
+#define D(name, n) {"kernel32.dll", #name, name, n}
+#define DA(name, fn, n) {"kernel32.dll", name, fn, n}
+
+const HleDef kDefs[] = {
+    D(CreateFileA, 7), D(CreateFileW, 7), D(ReadFile, 5), D(WriteFile, 5), D(GetOverlappedResult, 4),
+    D(SetFilePointer, 4), D(GetFileSize, 2), D(GetFileType, 1), D(FlushFileBuffers, 1), D(SetEndOfFile, 1),
+    D(CloseHandle, 1), D(GetStdHandle, 1), D(SetStdHandle, 2), D(SetHandleCount, 1), D(DeleteFileA, 1),
+    D(CreateDirectoryA, 2), D(GetFileAttributesA, 1), D(FindFirstFileA, 2), D(FindNextFileA, 2), D(FindClose, 1),
+    D(GetFullPathNameA, 4), D(GetCurrentDirectoryA, 2), D(SetCurrentDirectoryA, 1), D(GetDiskFreeSpaceA, 5),
+    D(GetVolumeInformationA, 8), D(GetDriveTypeA, 1), D(GetLogicalDriveStringsA, 2), D(GetSystemDirectoryA, 2),
+    D(CreateFileMappingA, 6), D(MapViewOfFile, 5), D(UnmapViewOfFile, 1),
+
+    D(VirtualAlloc, 4), D(VirtualFree, 3), D(VirtualProtect, 4), D(VirtualQuery, 3),
+    DA("IsBadReadPtr", IsBadPtr, 2), DA("IsBadWritePtr", IsBadPtr, 2), DA("IsBadCodePtr", IsBadPtr, 1),
+    D(GetProcessHeap, 0), D(IsDebuggerPresent, 0), D(HeapCreate, 3), D(HeapDestroy, 1), D(HeapAlloc, 3), D(HeapReAlloc, 4), D(HeapFree, 3), D(HeapSize, 3),
+    D(LocalAlloc, 2), D(LocalFree, 1), D(GlobalMemoryStatus, 1),
+
+    D(GetCommandLineA, 0), DA("GetEnvironmentStrings", GetEnvironmentStrings, 0),
+    DA("GetEnvironmentStringsA", GetEnvironmentStrings, 0), D(GetEnvironmentStringsW, 0),
+    DA("FreeEnvironmentStringsA", FreeEnvironmentStrings, 1), DA("FreeEnvironmentStringsW", FreeEnvironmentStrings, 1),
+    D(SetEnvironmentVariableA, 2), D(GetStartupInfoA, 1), D(GetVersionExA, 1), D(GetVersion, 0), D(GetSystemInfo, 1),
+    D(IsProcessorFeaturePresent, 1), D(GetModuleHandleA, 1), D(GetModuleFileNameA, 3), D(LoadLibraryA, 1),
+    D(FreeLibrary, 1), D(GetProcAddress, 2), D(GetCurrentProcess, 0), D(GetCurrentProcessId, 0),
+    D(GetCurrentThread, 0), D(GetCurrentThreadId, 0), D(ExitProcess, 1), D(TerminateProcess, 2),
+    D(FatalAppExitA, 2), D(SetErrorMode, 1), D(SetConsoleCtrlHandler, 2), D(OutputDebugStringA, 1),
+    D(SetUnhandledExceptionFilter, 1), D(UnhandledExceptionFilter, 1), D(RaiseException, 4), D(RtlUnwind, 4),
+    D(GetLastError, 0), D(SetLastError, 1),
+
+    D(CreateThread, 6), D(ResumeThread, 1), D(SuspendThread, 1), D(SetThreadPriority, 2), D(GetThreadPriority, 1),
+    D(TerminateThread, 2), D(Sleep, 1), D(WaitForSingleObject, 2), DA("WaitForSingleObjectEx", WaitForSingleObject, 3),
+    D(CreateEventA, 4), D(SetEvent, 1), D(ResetEvent, 1), D(CreateSemaphoreA, 4), D(ReleaseSemaphore, 3),
+    D(CreateMutexA, 3), D(ReleaseMutex, 1), D(InitializeCriticalSection, 1), D(InitializeCriticalSectionAndSpinCount, 2), D(DeleteCriticalSection, 1),
+    D(EnterCriticalSection, 1), D(LeaveCriticalSection, 1), D(InterlockedIncrement, 1),
+    D(InterlockedDecrement, 1), D(InterlockedExchange, 2), D(TlsAlloc, 0), D(TlsFree, 1), D(TlsGetValue, 1),
+    D(TlsSetValue, 2),
+
+    D(GetTickCount, 0), D(QueryPerformanceFrequency, 1), D(QueryPerformanceCounter, 1), D(GetLocalTime, 1),
+    D(GetSystemTimeAsFileTime, 1), D(GetTimeZoneInformation, 1), D(GetDateFormatA, 6), D(GetTimeFormatA, 6),
+
+    D(GetACP, 0), D(GetOEMCP, 0), D(IsValidCodePage, 1), D(IsValidLocale, 2), D(EnumSystemLocalesA, 2),
+    D(GetUserDefaultLCID, 0), DA("GetSystemDefaultLCID", GetUserDefaultLCID, 0), D(GetCPInfo, 2),
+    D(GetLocaleInfoA, 4), D(GetLocaleInfoW, 4), D(GetStringTypeA, 5), D(GetStringTypeW, 4), D(LCMapStringA, 6),
+    D(LCMapStringW, 6), D(CompareStringA, 6), D(CompareStringW, 6), D(MultiByteToWideChar, 6),
+    D(WideCharToMultiByte, 8), D(lstrcpyA, 2), D(lstrcatA, 2), D(lstrlenA, 1), D(lstrcmpiA, 2),
+
+    D(FindResourceA, 3), D(FindResourceW, 3), D(LoadResource, 2), D(LockResource, 1), D(SizeofResource, 2),
+};
+
+} // namespace
+
+void kernel32_init(uint32_t exe_base, const std::string &cmdline) {
+    g_exe_base = exe_base;
+    g_cmdline = guest_string(cmdline);
+    std::string env = std::string("PATH=C:\\WINDOWS\\system32;C:\\WINDOWS") + '\0' + "SystemRoot=C:\\WINDOWS" + '\0' +
+                      "TEMP=C:\\TEMP" + '\0' + '\0';
+    g_env_a = heap_alloc(uint32_t(env.size()), true);
+    std::memcpy(ptr(g_env_a), env.data(), env.size());
+    g_env_w = heap_alloc(uint32_t(env.size() * 2), true);
+    for (size_t i = 0; i < env.size(); i++)
+        wr16(g_env_w + 2 * uint32_t(i), uint8_t(env[i]));
+    for (int i = 0; i < 3; i++) {
+        auto f = std::make_shared<KFile>();
+        f->fd = i;
+        f->is_std = true;
+        g_std[i] = handle_new(f);
+    }
+    wr32(g_peb + PEB_PROCESS_HEAP, 0x00130000);
+}
+
+void register_kernel32() { hle_register(kDefs, sizeof(kDefs) / sizeof(kDefs[0])); }
+
+} // namespace w32

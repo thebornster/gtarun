@@ -1547,6 +1547,24 @@ bool FnLifter::lift(const ZydisDecodedInstruction &in, const ZydisDecodedOperand
         return false;
     }
 
+    // The runtime decides which CPU features the guest sees.
+    case ZYDIS_MNEMONIC_CPUID: {
+        FunctionCallee f = m_.getOrInsertFunction("recomp_cpuid", b_.getVoidTy(), i32(), i32(), b_.getPtrTy());
+        Value *out = b_.CreateAlloca(ArrayType::get(i32(), 4));
+        b_.CreateCall(f, {gpr(R_EAX), gpr(R_ECX), out});
+        const int dst[4] = {R_EAX, R_EBX, R_ECX, R_EDX};
+        for (int i = 0; i < 4; i++)
+            set_gpr(dst[i], b_.CreateLoad(i32(), b_.CreateConstGEP1_32(i32(), out, i)));
+        return true;
+    }
+    case ZYDIS_MNEMONIC_RDTSC: {
+        FunctionCallee f = m_.getOrInsertFunction("recomp_rdtsc", b_.getInt64Ty());
+        Value *t = b_.CreateCall(f, {});
+        set_gpr(R_EAX, b_.CreateTrunc(t, i32()));
+        set_gpr(R_EDX, b_.CreateTrunc(b_.CreateLShr(t, 32), i32()));
+        return true;
+    }
+
     case ZYDIS_MNEMONIC_INT3: fault(VEC_BP); return false;
     case ZYDIS_MNEMONIC_UD2: fault(VEC_UD); return false;
 

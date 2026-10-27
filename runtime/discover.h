@@ -6,10 +6,10 @@
 
 namespace rt {
 
-// Block starts reachable from the entry point and from code addresses found in data sections,
-// instruction operands and jump tables, entry point first. Pointers are only taken as code in the
-// executable section holding the entry point and in sections named _rwcseg; direct jumps and calls are
-// followed into any executable section.
-std::vector<uint32_t> discover_blocks(uint32_t image_base, uint32_t entry);
+// Block starts reachable from the entry point and exports and from code addresses found in data
+// sections, instruction operands and jump tables, entry point first. Pointers are only taken as code in
+// executable sections holding the entry point or an export and in sections named _rwcseg; direct jumps
+// and calls are followed into any executable section.
+std::vector<uint32_t> discover_blocks(uint32_t image_base, uint32_t entry, const std::vector<uint32_t> &exports = {});
 
 } // namespace rt

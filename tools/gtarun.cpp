@@ -20,6 +20,19 @@
 
 using namespace rt;
 
+// Compiles a guest module's code in the background, ahead of its first use.
+static void precompile_module(const Module &m) {
+    if (m.native)
+        return;
+    std::vector<uint32_t> exports;
+    for (auto &[name, addr] : m.exports)
+        exports.push_back(addr);
+    for (auto &[ord, addr] : m.ordinals)
+        exports.push_back(addr);
+    std::thread([base = m.base, entry = m.entry, exports] { jit_precompile(discover_blocks(base, entry, exports)); })
+        .detach();
+}
+
 static void print_stats() {
     auto d = dispatch_stats();
     auto j = jit_stats();
@@ -93,12 +106,17 @@ int main(int argc, char **argv) {
     Module *m = load_exe(exe);
     if (!m)
         return 1;
-    if (cache && !g_run.interp_only)
-        std::thread([base = m->base, entry = m->entry] { jit_precompile(discover_blocks(base, entry)); }).detach();
     process_init(m->base);
     GuestThread *main_thread = thread_adopt(1 << 20);
     w32::kernel32_init(m->base, std::string(w32::kGameDirWin) + "\\" + fs::path(exe).filename().string());
-    set_dll_init([](Module &d) { call_guest(thread_current()->ctx, d.entry, {d.base, 1, 0}); });
+    bool precompile = cache && !g_run.interp_only;
+    set_dll_init([precompile](Module &d) {
+        if (precompile)
+            precompile_module(d);
+        call_guest(thread_current()->ctx, d.entry, {d.base, 1, 0});
+    });
+    if (precompile)
+        precompile_module(*m);
     run_dll_inits();
 
     uint32_t r = call_guest(main_thread->ctx, m->entry, {});

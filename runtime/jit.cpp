@@ -32,7 +32,6 @@
 #include <cstring>
 #include <deque>
 #include <fstream>
-#include <memory>
 #include <mutex>
 #include <shared_mutex>
 #include <thread>
@@ -416,31 +415,50 @@ void precompile_batch(TargetMachine &tm, const std::vector<uint32_t> &eips) {
         g_index.emplace(f.eip, CacheRef{idx, f});
 }
 
-void precompile_worker(std::shared_ptr<const std::vector<uint32_t>> eips, std::shared_ptr<std::atomic<size_t>> next,
-                       std::shared_ptr<std::atomic<int>> running) {
+// Precompile queue: block starts from every jit_precompile call, drained by kPreWorkers threads.
+constexpr int kPreWorkers = 4;
+std::mutex g_pre_m;
+std::condition_variable g_pre_cv;
+std::deque<uint32_t> g_pre_queue;
+int g_pre_busy = 0;
+uint64_t g_pre_done = 0; // since the queue was last empty
+std::chrono::steady_clock::time_point g_pre_t0;
+
+void precompile_worker() {
     // Utility QoS keeps this on the efficiency cores where possible, away from the game's threads.
     pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
     auto tm = make_tm(CodeGenOptLevel::None);
-    auto t0 = std::chrono::steady_clock::now();
-    size_t done = 0;
-    for (size_t i; (i = next->fetch_add(kBatch)) < eips->size();) {
+    for (;;) {
+        std::vector<uint32_t> take;
+        {
+            std::unique_lock<std::mutex> l(g_pre_m);
+            g_pre_cv.wait(l, [] { return !g_pre_queue.empty(); });
+            while (!g_pre_queue.empty() && take.size() < kBatch) {
+                take.push_back(g_pre_queue.front());
+                g_pre_queue.pop_front();
+            }
+            g_pre_busy++;
+        }
         std::vector<uint32_t> batch;
         {
             std::lock_guard<std::mutex> cl(g_compile_lock);
             std::shared_lock<std::shared_mutex> l(g_cache_lock);
-            for (size_t k = i; k < std::min(i + kBatch, eips->size()); k++)
-                if (!g_index.count((*eips)[k]) && !g_cache.count((*eips)[k]))
-                    batch.push_back((*eips)[k]);
+            for (uint32_t eip : take)
+                if (!g_index.count(eip) && !g_cache.count(eip))
+                    batch.push_back(eip);
         }
         if (!batch.empty())
             precompile_batch(*tm, batch);
-        done += batch.size();
+        std::lock_guard<std::mutex> l(g_pre_m);
+        g_pre_done += batch.size();
+        if (--g_pre_busy == 0 && g_pre_queue.empty()) {
+            std::fprintf(stderr, "jit: precompiled %llu blocks in %.1f s\n", (unsigned long long)g_pre_done,
+                         std::chrono::duration<double>(std::chrono::steady_clock::now() - g_pre_t0).count());
+            std::lock_guard<std::mutex> sl(g_q_m);
+            g_stats.precompiled += g_pre_done;
+            g_pre_done = 0;
+        }
     }
-    std::lock_guard<std::mutex> l(g_q_m);
-    g_stats.precompiled += done;
-    if (--*running == 0)
-        std::fprintf(stderr, "jit: precompiled %llu blocks in %.1f s\n", (unsigned long long)g_stats.precompiled,
-                     std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
 }
 
 } // namespace
@@ -466,12 +484,16 @@ void jit_open_cache(const std::string &path) {
 }
 
 void jit_precompile(std::vector<uint32_t> eips) {
-    constexpr int kWorkers = 4;
-    auto list = std::make_shared<const std::vector<uint32_t>>(std::move(eips));
-    auto next = std::make_shared<std::atomic<size_t>>(0);
-    auto running = std::make_shared<std::atomic<int>>(kWorkers);
-    for (int i = 0; i < kWorkers; i++)
-        std::thread(precompile_worker, list, next, running).detach();
+    static std::once_flag started;
+    std::call_once(started, [] {
+        for (int i = 0; i < kPreWorkers; i++)
+            std::thread(precompile_worker).detach();
+    });
+    std::lock_guard<std::mutex> l(g_pre_m);
+    if (g_pre_queue.empty() && !g_pre_busy)
+        g_pre_t0 = std::chrono::steady_clock::now();
+    g_pre_queue.insert(g_pre_queue.end(), eips.begin(), eips.end());
+    g_pre_cv.notify_all();
 }
 
 GuestFn jit_block(uint32_t eip) {

@@ -29,7 +29,7 @@ const Range *find(const std::vector<Range> &rs, uint32_t a) {
 
 } // namespace
 
-std::vector<uint32_t> discover_blocks(uint32_t base, uint32_t entry) {
+std::vector<uint32_t> discover_blocks(uint32_t base, uint32_t entry, const std::vector<uint32_t> &exports) {
     std::vector<Range> exec, seedable, data;
     uint32_t nt = base + rd32(base + 0x3c);
     uint32_t nsec = rd16(nt + 6), sec = nt + 24 + rd16(nt + 20);
@@ -42,7 +42,10 @@ std::vector<uint32_t> discover_blocks(uint32_t base, uint32_t entry) {
             continue;
         }
         exec.push_back(r);
-        if ((entry >= r.lo && entry < r.hi) || !std::strcmp(name, "_rwcseg"))
+        bool root = !std::strcmp(name, "_rwcseg") || (entry >= r.lo && entry < r.hi);
+        for (uint32_t e : exports)
+            root = root || (e >= r.lo && e < r.hi);
+        if (root)
             seedable.push_back(r);
     }
 
@@ -119,6 +122,8 @@ std::vector<uint32_t> discover_blocks(uint32_t base, uint32_t entry) {
     };
     // Code reachable from the entry point first: it runs earliest.
     add(entry, false);
+    for (uint32_t e : exports)
+        add(e, false);
     walk();
     for (const Range &r : data)
         for (uint32_t a = (r.lo + 3) & ~3u; a + 4 <= r.hi; a += 4)

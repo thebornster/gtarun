@@ -21,6 +21,7 @@
 #include <llvm/Transforms/Scalar/SROA.h>
 #include <llvm/Transforms/Scalar/SimplifyCFG.h>
 
+#include <pthread.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -31,6 +32,7 @@
 #include <cstring>
 #include <deque>
 #include <fstream>
+#include <memory>
 #include <mutex>
 #include <shared_mutex>
 #include <thread>
@@ -117,20 +119,23 @@ std::mutex g_file_m;
 FILE *g_file;
 std::vector<char> g_file_data;
 std::vector<CachedObj> g_objs;
+std::deque<SmallVector<char, 0>> g_owned_objs; // precompiled objects not in g_file_data
 std::unordered_map<uint32_t, CacheRef> g_index;
 
-uint64_t code_hash(uint32_t eip, uint32_t len) {
+uint64_t bytes_hash(const uint8_t *p, uint32_t len) {
     uint64_t h = 0xcbf29ce484222325ull;
-    const uint8_t *p = ptr(eip);
     for (uint32_t i = 0; i < len; i++)
         h = (h ^ p[i]) * 0x100000001b3ull;
     return h;
 }
 
+uint64_t code_hash(uint32_t eip, uint32_t len) { return bytes_hash(ptr(eip), len); }
+
 // Hash of the lifter and JIT sources (see CMakeLists.txt): rebuilds that leave them alone keep the cache.
 void cache_key(uint8_t out[16]) {
+    const char *key = JIT_CACHE_KEY;
     for (int i = 0; i < 16; i++)
-        out[i] = uint8_t(std::stoul(std::string(JIT_CACHE_KEY + 2 * i, 2), nullptr, 16));
+        out[i] = uint8_t(std::stoul(std::string(key + 2 * i, 2), nullptr, 16));
 }
 
 void cache_open(const std::string &path) {
@@ -377,6 +382,67 @@ std::unique_ptr<TargetMachine> make_tm(CodeGenOptLevel level) {
     return cantFail(b.createTargetMachine());
 }
 
+// Compiles blocks at tier 1 into one object and indexes them like cache file records, so jit_block takes
+// them only while the guest bytes still match.
+void precompile_batch(TargetMachine &tm, const std::vector<uint32_t> &eips) {
+    LLVMContext ctx;
+    auto m = new_module(ctx, tm);
+    uint32_t id = g_next_id++;
+    std::vector<CacheFn> fns;
+    std::vector<uint8_t> code;
+    for (uint32_t eip : eips) {
+        // Lift and hash one snapshot: a mod may patch this code meanwhile.
+        const Region *r = vm_query(eip);
+        if (!r || eip >= r->base + r->committed)
+            continue;
+        uint32_t avail = std::min<uint32_t>(r->base + r->committed - eip, 16 * kMaxBlockInsns);
+        code.assign(ptr(eip), ptr(eip) + avail);
+        auto res = recomp::lift_block(*m, eip, code.data(), avail, fn_name(eip, id), kMaxBlockInsns);
+        if (res.fn)
+            fns.push_back({eip, res.end - eip, bytes_hash(code.data(), res.end - eip), 1, 0});
+    }
+    if (fns.empty())
+        return;
+    verify(*m);
+    optimize(*m, false);
+    SmallVector<char, 0> obj;
+    emit(tm, *m, obj);
+    cache_append(id, fns, obj);
+    std::lock_guard<std::mutex> cl(g_compile_lock);
+    auto &owned = g_owned_objs.emplace_back(std::move(obj));
+    uint32_t idx = uint32_t(g_objs.size());
+    g_objs.push_back({id, owned.data(), uint32_t(owned.size())});
+    for (auto &f : fns)
+        g_index.emplace(f.eip, CacheRef{idx, f});
+}
+
+void precompile_worker(std::shared_ptr<const std::vector<uint32_t>> eips, std::shared_ptr<std::atomic<size_t>> next,
+                       std::shared_ptr<std::atomic<int>> running) {
+    // Utility QoS keeps this on the efficiency cores where possible, away from the game's threads.
+    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+    auto tm = make_tm(CodeGenOptLevel::None);
+    auto t0 = std::chrono::steady_clock::now();
+    size_t done = 0;
+    for (size_t i; (i = next->fetch_add(kBatch)) < eips->size();) {
+        std::vector<uint32_t> batch;
+        {
+            std::lock_guard<std::mutex> cl(g_compile_lock);
+            std::shared_lock<std::shared_mutex> l(g_cache_lock);
+            for (size_t k = i; k < std::min(i + kBatch, eips->size()); k++)
+                if (!g_index.count((*eips)[k]) && !g_cache.count((*eips)[k]))
+                    batch.push_back((*eips)[k]);
+        }
+        if (!batch.empty())
+            precompile_batch(*tm, batch);
+        done += batch.size();
+    }
+    std::lock_guard<std::mutex> l(g_q_m);
+    g_stats.precompiled += done;
+    if (--*running == 0)
+        std::fprintf(stderr, "jit: precompiled %llu blocks in %.1f s\n", (unsigned long long)g_stats.precompiled,
+                     std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+}
+
 } // namespace
 
 void jit_init() {
@@ -397,6 +463,15 @@ void jit_init() {
 void jit_open_cache(const std::string &path) {
     std::lock_guard<std::mutex> cl(g_compile_lock);
     cache_open(path);
+}
+
+void jit_precompile(std::vector<uint32_t> eips) {
+    constexpr int kWorkers = 4;
+    auto list = std::make_shared<const std::vector<uint32_t>>(std::move(eips));
+    auto next = std::make_shared<std::atomic<size_t>>(0);
+    auto running = std::make_shared<std::atomic<int>>(kWorkers);
+    for (int i = 0; i < kWorkers; i++)
+        std::thread(precompile_worker, list, next, running).detach();
 }
 
 GuestFn jit_block(uint32_t eip) {

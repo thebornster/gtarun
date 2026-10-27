@@ -1,4 +1,5 @@
 // Runs a guest PE image: the test programs and the game.
+#include "discover.h"
 #include "dispatch.h"
 #include "jit.h"
 #include "mem.h"
@@ -15,6 +16,7 @@
 #include <cstring>
 #include <filesystem>
 #include <string>
+#include <thread>
 
 using namespace rt;
 
@@ -22,11 +24,11 @@ static void print_stats() {
     auto d = dispatch_stats();
     auto j = jit_stats();
     std::fprintf(stderr, "blocks run %llu, interpreted %llu, hle %llu | compiled %llu blocks (%llu insns) in %.1f ms, "
-                         "%llu interp sites, %llu cached, %llu hot (%.1f ms in background)\n",
+                         "%llu interp sites, %llu cached, %llu hot (%.1f ms in background), %llu precompiled\n",
                  (unsigned long long)d.blocks, (unsigned long long)d.interp, (unsigned long long)d.hle,
                  (unsigned long long)j.blocks, (unsigned long long)j.insns, j.compile_ms,
                  (unsigned long long)j.interp_sites, (unsigned long long)j.cached, (unsigned long long)j.hot,
-                 j.hot_ms);
+                 j.hot_ms, (unsigned long long)j.precompiled);
 }
 
 static int usage() {
@@ -91,6 +93,8 @@ int main(int argc, char **argv) {
     Module *m = load_exe(exe);
     if (!m)
         return 1;
+    if (cache && !g_run.interp_only)
+        std::thread([base = m->base, entry = m->entry] { jit_precompile(discover_blocks(base, entry)); }).detach();
     process_init(m->base);
     GuestThread *main_thread = thread_adopt(1 << 20);
     w32::kernel32_init(m->base, std::string(w32::kGameDirWin) + "\\" + fs::path(exe).filename().string());

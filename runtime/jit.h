@@ -5,12 +5,16 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace rt {
 
 void jit_init();
 // Loads compiled blocks from a cache file and appends new ones to it. Call before running guest code.
 void jit_open_cache(const std::string &path);
+// Compiles the blocks at eips on background threads before the guest first runs them. They join the
+// cache file and are used like its blocks, only while the guest bytes still match.
+void jit_precompile(std::vector<uint32_t> eips);
 // Compiled block starting at eip, or nullptr when its first instruction is not liftable and must be
 // interpreted.
 GuestFn jit_block(uint32_t eip);
@@ -29,6 +33,7 @@ struct JitStats {
     uint64_t cached = 0;   // blocks loaded from the cache file
     uint64_t hot = 0;      // blocks recompiled at tier 2
     double hot_ms = 0;     // background compile time
+    uint64_t precompiled = 0; // blocks compiled ahead of first use
 };
 JitStats jit_stats();
 

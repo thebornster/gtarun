@@ -42,6 +42,7 @@ add_library(runtime STATIC
   runtime/hle.cpp
   runtime/modules.cpp
   runtime/jit.cpp
+  runtime/discover.cpp
   runtime/interp.cpp
   runtime/dispatch.cpp
   runtime/thread.cpp

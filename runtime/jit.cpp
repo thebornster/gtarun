@@ -21,8 +21,6 @@
 #include <llvm/Transforms/Scalar/SROA.h>
 #include <llvm/Transforms/Scalar/SimplifyCFG.h>
 
-#include <mach-o/dyld.h>
-#include <mach-o/loader.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -91,7 +89,7 @@ std::deque<uint32_t> g_queue;
 
 // --- persistent object cache ----------------------------------------------------------------------
 //
-// File: header {magic, version, build uuid}, then records {kRecMagic, module id, n, obj size, n x CacheFn,
+// File: header {magic, version, cache key}, then records {kRecMagic, module id, n, obj size, n x CacheFn,
 // object}. A block is reused only when the guest bytes it was lifted from still hash the same, so code
 // patched by mods is recompiled. Records later in the file win.
 
@@ -129,25 +127,17 @@ uint64_t code_hash(uint32_t eip, uint32_t len) {
     return h;
 }
 
-// LC_UUID of the running binary: changes whenever the lifter or runtime is rebuilt.
-void build_uuid(uint8_t out[16]) {
-    std::memset(out, 0, 16);
-    auto *h = reinterpret_cast<const mach_header_64 *>(_dyld_get_image_header(0));
-    auto *lc = reinterpret_cast<const load_command *>(h + 1);
-    for (uint32_t i = 0; i < h->ncmds; i++) {
-        if (lc->cmd == LC_UUID) {
-            std::memcpy(out, reinterpret_cast<const uuid_command *>(lc)->uuid, 16);
-            return;
-        }
-        lc = reinterpret_cast<const load_command *>(reinterpret_cast<const char *>(lc) + lc->cmdsize);
-    }
+// Hash of the lifter and JIT sources (see CMakeLists.txt): rebuilds that leave them alone keep the cache.
+void cache_key(uint8_t out[16]) {
+    for (int i = 0; i < 16; i++)
+        out[i] = uint8_t(std::stoul(std::string(JIT_CACHE_KEY + 2 * i, 2), nullptr, 16));
 }
 
 void cache_open(const std::string &path) {
     uint8_t hdr[24], want[24];
     std::memcpy(want, &kFileMagic, 4);
     std::memcpy(want + 4, &kFileVersion, 4);
-    build_uuid(want + 8);
+    cache_key(want + 8);
     {
         std::ifstream in(path, std::ios::binary);
         g_file_data.assign(std::istreambuf_iterator<char>(in), {});

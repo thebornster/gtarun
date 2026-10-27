@@ -63,6 +63,17 @@ target_include_directories(runtime PUBLIC runtime win32)
 set_source_files_properties(win32/d3d9.cpp PROPERTIES INCLUDE_DIRECTORIES
   "${CMAKE_SOURCE_DIR}/third_party/dxvk/include/native/directx;${CMAKE_SOURCE_DIR}/third_party/dxvk/include/native/windows")
 target_compile_options(runtime PRIVATE -Wall -Wextra)
+# The JIT's cache file stays valid until a file that shapes compiled code changes; editing one reconfigures.
+set(JIT_CACHE_INPUTS recomp/cpu.h recomp/lift.h recomp/lift.cpp runtime/mem.h runtime/jit.cpp)
+set(jit_cache_key "${LLVM_PACKAGE_VERSION} ${zydis_VERSION}")
+foreach(f ${JIT_CACHE_INPUTS})
+  file(SHA256 ${CMAKE_SOURCE_DIR}/${f} h)
+  string(APPEND jit_cache_key " ${h}")
+endforeach()
+string(SHA256 jit_cache_key "${jit_cache_key}")
+string(SUBSTRING ${jit_cache_key} 0 32 jit_cache_key)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${JIT_CACHE_INPUTS})
+set_property(SOURCE runtime/jit.cpp APPEND PROPERTY COMPILE_DEFINITIONS JIT_CACHE_KEY="${jit_cache_key}")
 target_link_libraries(runtime PUBLIC recomp_core PkgConfig::UNICORN SDL3::SDL3)
 
 add_executable(gtarun tools/gtarun.cpp)

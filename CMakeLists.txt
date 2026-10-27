@@ -1,0 +1,62 @@
+cmake_minimum_required(VERSION 3.24)
+project(gta_sa_port LANGUAGES C CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE RelWithDebInfo)
+endif()
+
+list(APPEND CMAKE_PREFIX_PATH /opt/homebrew/opt/llvm /opt/homebrew/opt/zydis /opt/homebrew/opt/zycore-c)
+find_package(LLVM REQUIRED CONFIG)
+find_package(zycore REQUIRED CONFIG)
+find_package(zydis REQUIRED CONFIG)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(UNICORN REQUIRED IMPORTED_TARGET unicorn)
+
+add_library(recomp_core STATIC
+  recomp/pe.cpp
+  recomp/lift.cpp
+)
+target_include_directories(recomp_core PUBLIC recomp)
+target_include_directories(recomp_core SYSTEM PUBLIC ${LLVM_INCLUDE_DIRS})
+target_compile_definitions(recomp_core PUBLIC ${LLVM_DEFINITIONS})
+target_compile_options(recomp_core PRIVATE -Wall -Wextra)
+# zydis-targets links plain "Zycore", so the linker needs its directory.
+target_link_directories(recomp_core PUBLIC /opt/homebrew/opt/zycore-c/lib)
+target_link_libraries(recomp_core PUBLIC LLVM Zydis::Zydis Zycore::Zycore)
+
+add_executable(recomp
+  recomp/main.cpp
+  recomp/inspect.cpp
+)
+target_compile_options(recomp PRIVATE -Wall -Wextra)
+target_link_libraries(recomp PRIVATE recomp_core)
+
+add_executable(difftest tests/difftest.cpp)
+target_compile_options(difftest PRIVATE -Wall -Wextra)
+target_link_libraries(difftest PRIVATE recomp_core PkgConfig::UNICORN)
+
+# Test guest programs: freestanding i686 Windows PE images built with Homebrew LLVM/LLD.
+set(GUEST_CLANG /opt/homebrew/opt/llvm/bin/clang)
+set(GUEST_LINK /opt/homebrew/opt/lld/bin/lld-link)
+file(GLOB GUEST_PROGS ${CMAKE_SOURCE_DIR}/tests/progs/*.c)
+set(GUEST_EXES)
+foreach(src ${GUEST_PROGS})
+  get_filename_component(name ${src} NAME_WE)
+  set(obj ${CMAKE_BINARY_DIR}/guest/${name}.obj)
+  set(exe ${CMAKE_BINARY_DIR}/guest/${name}.exe)
+  add_custom_command(
+    OUTPUT ${exe}
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/guest
+    COMMAND ${GUEST_CLANG} -target i686-pc-windows-msvc -O2 -ffreestanding -fno-stack-protector
+            -fno-builtin -c ${src} -o ${obj}
+    COMMAND ${GUEST_LINK} /nologo /nodefaultlib /entry:entry /subsystem:console
+            /base:0x400000 /fixed ${obj} /out:${exe}
+    DEPENDS ${src}
+  )
+  list(APPEND GUEST_EXES ${exe})
+endforeach()
+add_custom_target(guest_progs ALL DEPENDS ${GUEST_EXES})

@@ -39,6 +39,8 @@ struct Window {
     std::map<int32_t, uint32_t> longs;
     std::string title, status; // the window shows title + status
     SDL_Window *sdl = nullptr;
+    // Borderless fullscreen over the desktop: w and h stay the game's resolution, which is scaled to fit.
+    bool fullscreen = false;
 };
 
 struct Msg {
@@ -188,6 +190,44 @@ void apply_mouse_mode(Window &w) {
         SDL_SetWindowRelativeMouseMode(w.sdl, g_cursor_count < 0 && (SDL_GetWindowFlags(w.sdl) & SDL_WINDOW_INPUT_FOCUS));
 }
 
+// Under g_m.
+void letterbox(const Window &w, int r[4]) {
+    int pw = w.w, ph = w.h;
+    SDL_GetWindowSizeInPixels(w.sdl, &pw, &ph);
+    double s = std::min(double(pw) / w.w, double(ph) / w.h);
+    int dw = int(w.w * s + 0.5), dh = int(w.h * s + 0.5);
+    r[0] = (pw - dw) / 2;
+    r[1] = (ph - dh) / 2;
+    r[2] = r[0] + dw;
+    r[3] = r[1] + dh;
+}
+
+// Window position in points to client coordinates of the game's resolution. Under g_m.
+uint32_t client_lparam(const Window *w, float x, float y) {
+    if (w && w->sdl && w->fullscreen) {
+        int r[4];
+        letterbox(*w, r);
+        float d = SDL_GetWindowPixelDensity(w->sdl);
+        x = (x * d - float(r[0])) * float(w->w) / float(r[2] - r[0]);
+        y = (y * d - float(r[1])) * float(w->h) / float(r[3] - r[1]);
+    }
+    return (uint32_t(int(y)) << 16) | (uint32_t(int(x)) & 0xFFFF);
+}
+
+uint32_t client_lparam(uint32_t hwnd, float x, float y) {
+    std::lock_guard<std::mutex> l(g_m);
+    return client_lparam(window(hwnd), x, y);
+}
+
+// Under g_m.
+void set_fullscreen(Window &w, bool on) {
+    if (!w.sdl || w.fullscreen == on)
+        return;
+    w.fullscreen = on;
+    bool ok = SDL_SetWindowFullscreen(w.sdl, on);
+    log("fullscreen %s%s", on ? "on" : "off", ok ? "" : " failed");
+}
+
 uint32_t hwnd_of(SDL_WindowID id) {
     std::lock_guard<std::mutex> l(g_m);
     auto it = g_by_sdl.find(id);
@@ -216,6 +256,17 @@ void translate(const SDL_Event &e) {
         bool down = e.type == SDL_EVENT_KEY_DOWN;
         if (down && !e.key.repeat && e.key.scancode == SDL_SCANCODE_F11)
             capture_profile();
+        // Cmd+Enter (or Alt+Enter, as on Windows) toggles fullscreen and does not reach the game.
+        if ((e.key.scancode == SDL_SCANCODE_RETURN || e.key.scancode == SDL_SCANCODE_KP_ENTER) &&
+            (e.key.mod & (SDL_KMOD_GUI | SDL_KMOD_ALT))) {
+            if (down && !e.key.repeat) {
+                uint32_t h = hwnd_of(e.key.windowID);
+                std::lock_guard<std::mutex> l(g_m);
+                if (Window *w = window(h))
+                    set_fullscreen(*w, !w->fullscreen);
+            }
+            return;
+        }
         KeyMap k = key_map(e.key.scancode);
         if (!k.dik)
             return;
@@ -235,7 +286,7 @@ void translate(const SDL_Event &e) {
         g_input.mouse_dx += int32_t(e.motion.xrel);
         g_input.mouse_dy += int32_t(e.motion.yrel);
         post(hwnd_of(e.motion.windowID), WM_MOUSEMOVE, mouse_wparam(),
-             (uint32_t(int(e.motion.y)) << 16) | (uint32_t(int(e.motion.x)) & 0xFFFF));
+             client_lparam(hwnd_of(e.motion.windowID), e.motion.x, e.motion.y));
         break;
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
     case SDL_EVENT_MOUSE_BUTTON_UP: {
@@ -249,7 +300,7 @@ void translate(const SDL_Event &e) {
                                             {WM_MBUTTONUP, WM_MBUTTONDOWN}};
         if (i < 3)
             post(hwnd_of(e.button.windowID), msgs[i][down], mouse_wparam(),
-                 (uint32_t(int(e.button.y)) << 16) | (uint32_t(int(e.button.x)) & 0xFFFF));
+                 client_lparam(hwnd_of(e.button.windowID), e.button.x, e.button.y));
         break;
     }
     case SDL_EVENT_MOUSE_WHEEL: {
@@ -280,13 +331,31 @@ void translate(const SDL_Event &e) {
     case SDL_EVENT_WINDOW_RESIZED: {
         uint32_t h = hwnd_of(e.window.windowID);
         {
+            // In fullscreen the game keeps its resolution and is scaled, so it does not see the size.
             std::lock_guard<std::mutex> l(g_m);
-            if (Window *w = window(h)) {
+            Window *w = window(h);
+            if (w && (w->fullscreen || (SDL_GetWindowFlags(w->sdl) & SDL_WINDOW_FULLSCREEN)))
+                break;
+            if (w) {
                 w->w = e.window.data1;
                 w->h = e.window.data2;
             }
         }
         post(h, WM_SIZE, 0, uint32_t(e.window.data2) << 16 | (uint32_t(e.window.data1) & 0xFFFF));
+        break;
+    }
+    case SDL_EVENT_WINDOW_ENTER_FULLSCREEN:
+    case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN: { // also when changed from the window's own controls
+        uint32_t h = hwnd_of(e.window.windowID);
+        std::lock_guard<std::mutex> l(g_m);
+        if (Window *w = window(h)) {
+            w->fullscreen = e.type == SDL_EVENT_WINDOW_ENTER_FULLSCREEN;
+            int r[4] = {};
+            if (w->fullscreen)
+                letterbox(*w, r);
+            log("fullscreen entered=%d client %dx%d shown at %d,%d-%d,%d", int(w->fullscreen), w->w, w->h, r[0],
+                r[1], r[2], r[3]);
+        }
         break;
     }
     case SDL_EVENT_WINDOW_CLOSE_REQUESTED: post(hwnd_of(e.window.windowID), WM_CLOSE, 0, 0); break;
@@ -404,6 +473,12 @@ W32(ShowWindow) {
         }
         SDL_ShowWindow(w->sdl);
         SDL_RaiseWindow(w->sdl);
+        // GTARUN_FULLSCREEN=1 starts the first shown window in fullscreen.
+        static bool start_fullscreen = getenv("GTARUN_FULLSCREEN") && *getenv("GTARUN_FULLSCREEN") == '1';
+        if (start_fullscreen) {
+            start_fullscreen = false;
+            set_fullscreen(*w, true);
+        }
     }
     log("ShowWindow %08x %u", a[0], a[1]);
     if (!was && a[1] != 7 && a[1] != 8 && a[1] != 4) { // not SW_SHOWMINNOACTIVE/SHOWNA/SHOWNOACTIVATE
@@ -836,6 +911,18 @@ void window_resize(uint32_t hwnd, int w, int h) {
     win->h = h;
     if (win->sdl)
         SDL_SetWindowSize(win->sdl, w, h);
+}
+
+bool window_present_rect(uint32_t hwnd, int32_t *ltrb) {
+    std::lock_guard<std::mutex> l(g_m);
+    Window *w = window(hwnd);
+    if (!w || !w->sdl || !w->fullscreen)
+        return false;
+    int r[4];
+    letterbox(*w, r);
+    for (int i = 0; i < 4; i++)
+        ltrb[i] = r[i];
+    return true;
 }
 
 void window_status(uint32_t hwnd, const std::string &status) {

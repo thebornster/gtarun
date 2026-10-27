@@ -559,7 +559,14 @@ void count_frame() {
 W32(Dev_Present) {
     count_frame();
     screenshot(D(a[0]));
-    return D(a[0])->Present(P<RECT>(a[1]), P<RECT>(a[2]), HWND(a[3] ? sdl_window(a[3]) : nullptr), nullptr);
+    const RECT *dst = P<RECT>(a[2]);
+    int32_t r[4];
+    RECT box;
+    if (!dst && window_present_rect(a[3] ? a[3] : g_device_hwnd, r)) {
+        box = {r[0], r[1], r[2], r[3]};
+        dst = &box;
+    }
+    return D(a[0])->Present(P<RECT>(a[1]), dst, HWND(a[3] ? sdl_window(a[3]) : nullptr), nullptr);
 }
 W32(Dev_GetBackBuffer) {
     IDirect3DSurface9 *s = nullptr;

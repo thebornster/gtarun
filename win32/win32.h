@@ -60,6 +60,9 @@ void *sdl_window(uint32_t hwnd);
 void post_message(uint32_t hwnd, uint32_t msg, uint32_t wparam, uint32_t lparam);
 // Sets a guest window's client size.
 void window_resize(uint32_t hwnd, int w, int h);
+// In fullscreen, the rect in window pixels that shows the client area at its own aspect ratio, as
+// left, top, right, bottom. False when the window is not fullscreen.
+bool window_present_rect(uint32_t hwnd, int32_t *ltrb);
 // Shows status text after a guest window's own title.
 void window_status(uint32_t hwnd, const std::string &status);
 

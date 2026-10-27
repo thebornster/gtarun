@@ -25,6 +25,7 @@
 #include <mach-o/loader.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -79,6 +80,10 @@ thread_local Slot t_slots[kSlots];
 Slot &slot(uint32_t eip) { return t_slots[(eip ^ (eip >> 13)) & (kSlots - 1)]; }
 std::atomic<uint32_t> g_next_id{1};
 JitStats g_stats;
+
+std::atomic<bool> g_track{false};
+std::mutex g_track_m;
+std::unordered_map<uint32_t, std::vector<uint32_t>> g_insns; // sorted, per block
 
 std::mutex g_q_m;
 std::condition_variable g_q_cv;
@@ -257,12 +262,13 @@ GuestFn lookup(uint32_t eip, uint32_t id) { return cantFail(g_jit->lookup(fn_nam
 uint32_t lift(Module &m, uint32_t eip, const std::string &name, uint32_t *insns) {
     // Decode window: up to the HLE region, which holds no guest code.
     size_t avail = eip < kHleBase ? std::min<size_t>(kHleBase - eip, 16 * kMaxBlockInsns) : 0;
-    auto res = recomp::lift_block(m, eip, ptr(eip), avail, name, kMaxBlockInsns);
-    // Stop the block before the first unsupported instruction; the dispatcher interprets that one.
-    if (!res.fn && res.insns > 0)
-        res = recomp::lift_block(m, eip, ptr(eip), avail, name, res.insns);
+    auto res = recomp::lift_region(m, eip, ptr(eip), avail, name, kMaxBlockInsns);
     if (!res.fn)
         return 0;
+    if (g_track) {
+        std::lock_guard<std::mutex> l(g_track_m);
+        g_insns[eip] = std::move(res.addrs);
+    }
     *insns = uint32_t(res.insns);
     return res.end - eip;
 }
@@ -447,6 +453,16 @@ uint32_t jit_block_len(uint32_t eip) {
     std::shared_lock<std::shared_mutex> l(g_cache_lock);
     auto it = g_cache.find(eip);
     return it == g_cache.end() ? 0 : it->second.len;
+}
+
+void jit_track_insns() { g_track = true; }
+
+int jit_block_has(uint32_t eip, uint32_t addr) {
+    std::lock_guard<std::mutex> l(g_track_m);
+    auto it = g_insns.find(eip);
+    if (it == g_insns.end())
+        return -1;
+    return std::binary_search(it->second.begin(), it->second.end(), addr);
 }
 
 JitStats jit_stats() {

@@ -9,6 +9,8 @@
 #include <cmath>
 #include <cstddef>
 #include <functional>
+#include <map>
+#include <set>
 #include <vector>
 
 using namespace llvm;
@@ -33,8 +35,7 @@ public:
         ctx_ = fn->getArg(0);
         mem_ = fn->getArg(1);
         auto *entry = BasicBlock::Create(ctx(), "entry", fn);
-        auto *body = BasicBlock::Create(ctx(), "body", fn);
-        exit_ = BasicBlock::Create(ctx(), "exit", fn);
+        body_ = BasicBlock::Create(ctx(), "body", fn);
         b_.SetInsertPoint(entry);
         for (int i = 0; i < 8; i++) {
             gpr_[i] = b_.CreateAlloca(i32());
@@ -49,23 +50,53 @@ public:
             b_.CreateStore(b_.CreateICmpNE(b_.CreateAnd(ef, kFlagBit[f]), b_.getInt32(0)), flag_[f]);
         }
         // State only some blocks touch (x87) is loaded lazily in front of this branch.
-        prologue_end_ = b_.CreateBr(body);
-        b_.SetInsertPoint(body);
+        prologue_end_ = b_.CreateBr(body_);
+        b_.SetInsertPoint(body_);
     }
 
     // Lifts one instruction. Returns false when it ended the block (control transfer or fault).
     bool lift(const ZydisDecodedInstruction &in, const ZydisDecodedOperand *ops, uint32_t addr);
 
-    // Ends lifting: falls through to `next` if the block is still open, then emits the exit flush.
-    void finish(bool open, uint32_t next) {
-        if (open) {
-            b_.CreateStore(b_.getInt32(next), eip_);
-            b_.CreateBr(exit_);
+    // Lifts the code at `addr` that `insns` lists. Branches to a `leaders` address stay in the function;
+    // every other path leaves with eip at the next instruction. Returns the instructions lifted.
+    int lift_region(uint32_t addr, const std::set<uint32_t> &insns, const std::set<uint32_t> &leaders,
+                    const std::function<bool(uint32_t, ZydisDecodedInstruction &, ZydisDecodedOperand *)> &decode) {
+        insns_ = &insns;
+        leaders_ = &leaders;
+        labels_[addr] = {body_, 0};
+        std::vector<uint32_t> todo{addr};
+        int n = 0;
+        while (!todo.empty()) {
+            uint32_t a = todo.back();
+            todo.pop_back();
+            b_.SetInsertPoint(labels_[a].bb);
+            depth_ = labels_[a].depth;
+            for (;;) {
+                ZydisDecodedInstruction in;
+                ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+                if (!insns.count(a) || !decode(a, in, ops)) {
+                    exit_to(b_.getInt32(a));
+                    break;
+                }
+                failed_at_ = a;
+                n++;
+                if (!lift(in, ops, a))
+                    break;
+                a += in.length;
+                if (leaders.count(a)) {
+                    go(a);
+                    break;
+                }
+            }
+            for (; pending_ < labels_order_.size(); pending_++)
+                todo.push_back(labels_order_[pending_]);
         }
-        b_.SetInsertPoint(exit_);
-        flush(b_.CreateLoad(i32(), eip_));
-        b_.CreateRetVoid();
+        finish();
+        return n;
     }
+
+    // Address of the instruction being lifted, for an Unsupported thrown from lift_region.
+    uint32_t failed_at() const { return failed_at_; }
 
 private:
     LLVMContext &ctx() { return m_.getContext(); }
@@ -334,10 +365,62 @@ private:
         return v;
     }
 
-    // Ends the block with eip = target.
+    // Block for a branch to `t`, or nullptr when the branch leaves the function. A target is entered with
+    // one x87 stack depth; a branch arriving with another leaves instead.
+    BasicBlock *label(uint32_t t) {
+        if (!leaders_ || !leaders_->count(t) || !insns_->count(t))
+            return nullptr;
+        auto it = labels_.find(t);
+        if (it != labels_.end())
+            return it->second.depth == depth_ ? it->second.bb : nullptr;
+        auto *bb = BasicBlock::Create(ctx(), "", fn_);
+        labels_[t] = {bb, depth_};
+        labels_order_.push_back(t);
+        return bb;
+    }
+
+    // Continues at guest address t, inside the function when possible.
+    void go(uint32_t t) {
+        BasicBlock *bb = label(t);
+        if (!bb)
+            return exit_to(b_.getInt32(t));
+        // Loops re-read guest memory each iteration: another thread may be what ends them.
+        if (t <= addr_)
+            b_.CreateFence(AtomicOrdering::SequentiallyConsistent, SyncScope::SingleThread);
+        b_.CreateBr(bb);
+    }
+
     void jump(Value *target) {
+        if (auto *k = dyn_cast<ConstantInt>(target))
+            return go(uint32_t(k->getZExtValue()));
+        exit_to(target);
+    }
+
+    // Leaves the function with eip = target. The state flush is shared by all exits at one x87 depth and
+    // emitted by finish(), once every block that may touch x87 slots has been lifted.
+    void exit_to(Value *target) {
         b_.CreateStore(target, eip_);
-        b_.CreateBr(exit_);
+        b_.CreateBr(tail(depth_, -1));
+    }
+
+    BasicBlock *tail(int depth, int vec) {
+        BasicBlock *&bb = tails_[{depth, vec}];
+        if (!bb)
+            bb = BasicBlock::Create(ctx(), vec < 0 ? "exit" : "fault", fn_);
+        return bb;
+    }
+
+    void finish() {
+        FunctionCallee raise = m_.getOrInsertFunction("recomp_raise", b_.getVoidTy(), b_.getPtrTy(), b_.getPtrTy(), i32());
+        for (auto &[key, bb] : tails_) {
+            b_.SetInsertPoint(bb);
+            depth_ = key.first;
+            flush(b_.CreateLoad(i32(), eip_));
+            // A fault hands the handler the pre-instruction state; it owns ctx then (it may redirect eip).
+            if (key.second >= 0)
+                b_.CreateCall(raise, {ctx_, mem_, b_.getInt32(key.second)});
+            b_.CreateRetVoid();
+        }
     }
 
     // Writes all lifted state back to ctx.
@@ -351,12 +434,8 @@ private:
     }
 
     void fault(Vector vec) {
-        FunctionCallee raise = m_.getOrInsertFunction("recomp_raise", b_.getVoidTy(), b_.getPtrTy(), b_.getPtrTy(), i32());
-        // Flush first so the handler sees the pre-instruction state.
-        flush(b_.getInt32(addr_));
-        b_.CreateCall(raise, {ctx_, mem_, b_.getInt32(vec)});
-        // The handler owns ctx now (it may redirect eip), so skip the exit flush.
-        b_.CreateRetVoid();
+        b_.CreateStore(b_.getInt32(addr_), eip_);
+        b_.CreateBr(tail(depth_, vec));
     }
 
     // Branches to a fault block when `bad` holds and continues in a fresh block otherwise.
@@ -518,8 +597,19 @@ private:
     IRBuilder<> b_;
     Value *ctx_, *mem_;
     AllocaInst *gpr_[8], *flag_[NFLAGS], *eip_, *eflags_;
-    BasicBlock *exit_;
+    BasicBlock *body_;
     Instruction *prologue_end_;
+
+    const std::set<uint32_t> *insns_ = nullptr, *leaders_ = nullptr;
+    struct Label {
+        BasicBlock *bb;
+        int depth;
+    };
+    std::map<uint32_t, Label> labels_;
+    std::vector<uint32_t> labels_order_;
+    size_t pending_ = 0;
+    std::map<std::pair<int, int>, BasicBlock *> tails_; // {x87 depth, fault vector or -1}: shared exits
+    uint32_t failed_at_ = 0;
 
     bool x87_ = false;
     int depth_ = 0;
@@ -1542,8 +1632,12 @@ bool FnLifter::lift(const ZydisDecodedInstruction &in, const ZydisDecodedOperand
         } else {
             c = cond(in.opcode & 15);
         }
-        b_.CreateStore(b_.CreateSelect(c, b_.getInt32(branch_target(ops[0])), b_.getInt32(next_)), eip_);
-        b_.CreateBr(exit_);
+        auto *taken = BasicBlock::Create(ctx(), "", fn_), *fall = BasicBlock::Create(ctx(), "", fn_);
+        b_.CreateCondBr(c, taken, fall);
+        b_.SetInsertPoint(taken);
+        go(branch_target(ops[0]));
+        b_.SetInsertPoint(fall);
+        go(next_);
         return false;
     }
 
@@ -1576,42 +1670,105 @@ bool FnLifter::lift(const ZydisDecodedInstruction &in, const ZydisDecodedOperand
     throw Unsupported{ZydisMnemonicGetString(mn)};
 }
 
+// Lifts the instructions `scan` finds from addr; see lift_region.
+template <class Scan>
+LiftResult lift_scanned(Module &m, uint32_t addr, const uint8_t *code, size_t len, const std::string &name, Scan scan) {
+    LiftResult res;
+    ZydisDecoder dec;
+    ZydisDecoderInit(&dec, ZYDIS_MACHINE_MODE_LEGACY_32, ZYDIS_STACK_WIDTH_32);
+    auto decode = [&](uint32_t a, ZydisDecodedInstruction &in, ZydisDecodedOperand *ops) {
+        return a >= addr && a - addr < len &&
+               ZYAN_SUCCESS(ZydisDecoderDecodeFull(&dec, code + (a - addr), len - (a - addr), &in, ops));
+    };
+
+    std::set<uint32_t> stops;
+    // Each unsupported instruction found ends the region before it; give up after a few.
+    for (int attempt = 0; attempt < 8; attempt++) {
+        std::set<uint32_t> insns, leaders;
+        res.end = scan(decode, stops, insns, leaders);
+
+        LLVMContext &c = m.getContext();
+        auto *fty = FunctionType::get(Type::getVoidTy(c), {PointerType::getUnqual(c), PointerType::getUnqual(c)}, false);
+        Function *fn = Function::Create(fty, Function::ExternalLinkage, name, m);
+        fn->addParamAttr(0, Attribute::NoAlias);
+        fn->addParamAttr(1, Attribute::NoAlias);
+        fn->addFnAttr(Attribute::NoUnwind);
+        FnLifter fl(m, fn);
+        try {
+            res.insns = fl.lift_region(addr, insns, leaders, decode);
+            res.addrs.assign(insns.begin(), insns.end());
+            res.fn = fn;
+            res.err.clear();
+            return res;
+        } catch (const Unsupported &u) {
+            fn->eraseFromParent();
+            res.err = u.what;
+            res.insns = 0;
+            if (fl.failed_at() == addr)
+                break;
+            stops.insert(fl.failed_at());
+        }
+    }
+    res.fn = nullptr;
+    return res;
+}
+
 } // namespace
 
 LiftResult lift_block(Module &m, uint32_t addr, const uint8_t *code, size_t len, const std::string &name,
                       int max_insns) {
-    LiftResult res;
-    ZydisDecoder dec;
-    ZydisDecoderInit(&dec, ZYDIS_MACHINE_MODE_LEGACY_32, ZYDIS_STACK_WIDTH_32);
+    return lift_scanned(m, addr, code, len, name,
+                        [&](auto &decode, const std::set<uint32_t> &stops, std::set<uint32_t> &insns, auto &) {
+                            uint32_t a = addr;
+                            ZydisDecodedInstruction in;
+                            ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+                            while (int(insns.size()) < max_insns && !stops.count(a) && decode(a, in, ops)) {
+                                insns.insert(a);
+                                a += in.length;
+                                if (in.meta.branch_type != ZYDIS_BRANCH_TYPE_NONE)
+                                    break;
+                            }
+                            return a;
+                        });
+}
 
-    LLVMContext &c = m.getContext();
-    auto *fty = FunctionType::get(Type::getVoidTy(c), {PointerType::getUnqual(c), PointerType::getUnqual(c)}, false);
-    Function *fn = Function::Create(fty, Function::ExternalLinkage, name, m);
-    fn->addParamAttr(0, Attribute::NoAlias);
-    fn->addParamAttr(1, Attribute::NoAlias);
-    fn->addFnAttr(Attribute::NoUnwind);
-
-    try {
-        FnLifter fl(m, fn);
-        size_t off = 0;
-        bool open = true;
-        while (open && off < len && res.insns < max_insns) {
-            ZydisDecodedInstruction in;
-            ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
-            if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&dec, code + off, len - off, &in, ops)))
-                throw Unsupported{"undecodable"};
-            open = fl.lift(in, ops, addr + uint32_t(off));
-            off += in.length;
-            res.insns++;
-        }
-        fl.finish(open, addr + uint32_t(off));
-        res.end = addr + uint32_t(off);
-        res.fn = fn;
-    } catch (const Unsupported &u) {
-        fn->eraseFromParent();
-        res.err = u.what;
-    }
-    return res;
+LiftResult lift_region(Module &m, uint32_t addr, const uint8_t *code, size_t len, const std::string &name,
+                       int max_insns) {
+    return lift_scanned(m, addr, code, len, name,
+                        [&](auto &decode, const std::set<uint32_t> &stops, std::set<uint32_t> &insns,
+                            std::set<uint32_t> &leaders) {
+                            uint32_t end = addr;
+                            std::vector<uint32_t> todo{addr};
+                            leaders.insert(addr);
+                            while (!todo.empty()) {
+                                uint32_t a = todo.back();
+                                todo.pop_back();
+                                ZydisDecodedInstruction in;
+                                ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+                                while (!insns.count(a) && int(insns.size()) < max_insns && !stops.count(a) &&
+                                       decode(a, in, ops)) {
+                                    insns.insert(a);
+                                    a += in.length;
+                                    end = std::max(end, a);
+                                    if (in.meta.branch_type == ZYDIS_BRANCH_TYPE_NONE)
+                                        continue;
+                                    // Direct jumps and conditional branches stay in the region.
+                                    bool cond = in.meta.category == ZYDIS_CATEGORY_COND_BR;
+                                    if ((!cond && in.meta.category != ZYDIS_CATEGORY_UNCOND_BR) ||
+                                        ops[0].type != ZYDIS_OPERAND_TYPE_IMMEDIATE || in.operand_width != 32)
+                                        break;
+                                    uint32_t t = a + uint32_t(ops[0].imm.value.s);
+                                    if (t >= addr) {
+                                        leaders.insert(t);
+                                        todo.push_back(t);
+                                    }
+                                    if (!cond)
+                                        break;
+                                    leaders.insert(a);
+                                }
+                            }
+                            return end;
+                        });
 }
 
 } // namespace recomp

@@ -141,18 +141,30 @@ void verify_report(uint32_t eip, const Ctx &in, const Ctx &u, const Ctx &j, cons
                  in.gpr[7], in.eflags);
 }
 
+// Calls, returns and indirect jumps always leave a compiled block.
+bool leaves_block(uint32_t eip) {
+    const uint8_t *p = ptr(eip);
+    unsigned ext = (p[1] >> 3) & 7;
+    return p[0] == 0xC3 || p[0] == 0xC2 || p[0] == 0xE8 || (p[0] == 0xFF && ext >= 2 && ext <= 5);
+}
+
 // Runs the block in Unicorn while logging its writes, undoes them, then runs the compiled block.
 int verify_block(Ctx &c, GuestFn f) {
-    uint32_t start = c.eip, end = start + jit_block_len(start);
+    uint32_t start = c.eip;
+    // Blocks loaded from the cache file were not tracked.
+    if (jit_block_has(start, start) != 1)
+        return run_block(c, f);
     Ctx in = c, u = c;
     std::vector<WriteRec> log;
     interp_record_writes(&log);
     int uvec = -1;
     for (int n = 0; n < 1 << 20; n++) {
         uint32_t pre = u.eip;
+        bool leaves = leaves_block(pre);
         uvec = interp_step(u);
-        // Within a block execution only moves forward, except a rep instruction repeating itself.
-        if (uvec >= 0 || !(u.eip == pre || (u.eip > pre && u.eip < end)))
+        // The block runs until it reaches an instruction it did not lift or takes a call, return or
+        // indirect jump; a rep instruction repeating stays.
+        if (uvec >= 0 || leaves || (u.eip != pre && jit_block_has(start, u.eip) != 1))
             break;
     }
     interp_record_writes(nullptr);
@@ -241,6 +253,8 @@ extern "C" uint64_t recomp_rdtsc() {
 namespace rt {
 
 void dispatch_init() {
+    if (g_verify)
+        jit_track_insns();
     struct sigaction sa = {};
     sa.sa_sigaction = on_signal;
     sa.sa_flags = SA_SIGINFO;

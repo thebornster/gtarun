@@ -26,6 +26,7 @@ constexpr int kOutRate = 48000;
 
 constexpr uint32_t E_NOINTERFACE = 0x80004002;
 constexpr uint32_t DSERR_INVALIDPARAM = 0x80070057;
+constexpr uint32_t DSERR_CONTROLUNAVAIL = 0x8878001E;
 
 struct Vec3 {
     float x = 0, y = 0, z = 0;
@@ -337,6 +338,9 @@ W32(BufStop) {
 W32(BufUnlock) { return 0; }
 W32(BufRestore) { return 0; }
 
+// No effects are supported: clearing them succeeds, adding any fails as for a buffer without DSBCAPS_CTRLFX.
+W32(BufSetFX) { return a[1] ? DSERR_CONTROLUNAVAIL : 0; }
+
 uint32_t new_buffer(uint32_t desc, std::shared_ptr<Buffer> share);
 
 // --- IDirectSound3DBuffer and IDirectSound3DListener ----------------------------------------------
@@ -559,7 +563,8 @@ void build_vtables() {
                            {"SetFrequency", BufSetFrequency, 2},
                            {"Stop", BufStop, 1},
                            {"Unlock", BufUnlock, 5},
-                           {"Restore", BufRestore, 1}},
+                           {"Restore", BufRestore, 1},
+                           {"SetFX", BufSetFX, 4}},
                           24);
     g_3d_vt = com_vtable("IDirectSound3DBuffer",
                          {{"QueryInterface", BufQueryInterface, 3},

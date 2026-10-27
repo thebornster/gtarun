@@ -25,6 +25,8 @@ void hle_register(const HleDef *defs, size_t n);
 // Thunk for dll!name; unknown functions get a stub that reports the call and stops.
 uint32_t hle_thunk(const std::string &dll, const std::string &name);
 uint32_t hle_thunk_ordinal(const std::string &dll, uint16_t ordinal);
+// True when dll!name (or "#ordinal") has a native implementation.
+bool hle_has(const std::string &dll, const std::string &name);
 // Thunk for a native function that is not exported by any DLL (COM methods, internal callbacks).
 uint32_t hle_thunk_fn(const char *name, HleFn fn, int nargs);
 // True when dll is implemented natively rather than loaded as a guest image.

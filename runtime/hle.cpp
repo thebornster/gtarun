@@ -64,6 +64,11 @@ uint32_t hle_thunk(const std::string &dll, const std::string &name) {
     return a;
 }
 
+bool hle_has(const std::string &dll, const std::string &name) {
+    std::lock_guard<std::mutex> l(g_lock);
+    return g_defs.count(lower(dll) + "!" + name) != 0;
+}
+
 uint32_t hle_thunk_ordinal(const std::string &dll, uint16_t ordinal) {
     return hle_thunk(dll, "#" + std::to_string(ordinal));
 }

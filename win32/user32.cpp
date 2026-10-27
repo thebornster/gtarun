@@ -488,6 +488,30 @@ void desktop_size(int *w, int *h) {
 
 W32(GetDesktopWindow) { return kDesktop; }
 
+// Only the desktop mode is listed, at index 0 and as the current and registry settings. The fields after
+// the device name start 32 bytes later in DEVMODEW, and again after the form name.
+uint32_t enum_display_settings(uint32_t index, uint32_t dm, bool wide) {
+    if (index != 0 && index != 0xFFFFFFFF && index != 0xFFFFFFFE)
+        return 0;
+    int w, h, hz = 60;
+    desktop_size(&w, &h);
+    if (g_sdl)
+        if (const SDL_DisplayMode *m = SDL_GetDesktopDisplayMode(SDL_GetPrimaryDisplay()); m && m->refresh_rate > 0)
+            hz = int(m->refresh_rate + 0.5f);
+    uint32_t name = wide ? 64 : 32, form = wide ? 64 : 32;
+    wr32(dm + name + 8, 0x40000 | 0x80000 | 0x100000 | 0x200000 | 0x400000); // dmFields
+    uint32_t pels = dm + name + 38 + form + 2;
+    wr32(pels, 32);
+    wr32(pels + 4, uint32_t(w));
+    wr32(pels + 8, uint32_t(h));
+    wr32(pels + 12, 0);
+    wr32(pels + 16, uint32_t(hz));
+    return 1;
+}
+
+W32(EnumDisplaySettingsA) { return enum_display_settings(a[1], a[2], false); }
+W32(EnumDisplaySettingsW) { return enum_display_settings(a[1], a[2], true); }
+
 W32(GetClientRect) {
     if (a[0] == kDesktop) {
         int w, h;
@@ -728,7 +752,7 @@ const HleDef kDefs[] = {
     D(AdjustWindowRectEx, 4), D(ClientToScreen, 2), D(PeekMessageA, 5), D(TranslateMessage, 1),
     D(DispatchMessageA, 1), D(SendMessageA, 4), D(PostMessageA, 4), D(GetMessageA, 4), D(PostQuitMessage, 1), D(SetTimer, 4), D(LoadIconA, 2),
     D(LoadCursorA, 2), D(SetCursor, 1), D(ShowCursor, 1), D(SetCursorPos, 2), D(ClipCursor, 1), D(SetCapture, 1),
-    D(ReleaseCapture, 0), D(GetKeyState, 1), D(GetAsyncKeyState, 1), D(GetKeyboardLayout, 1), D(MapVirtualKeyA, 2),
+    D(ReleaseCapture, 0), D(GetKeyState, 1), D(GetAsyncKeyState, 1), D(GetKeyboardLayout, 1), D(EnumDisplaySettingsA, 3), D(EnumDisplaySettingsW, 3), D(MapVirtualKeyA, 2),
     D(SystemParametersInfoA, 4), D(MessageBoxA, 4), D(DialogBoxParamA, 5), D(EndDialog, 2), D(GetDlgItem, 2),
     {"user32.dll", "wsprintfA", wsprintfA, kCdecl},
 };

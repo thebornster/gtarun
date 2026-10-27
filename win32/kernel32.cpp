@@ -15,6 +15,7 @@
 
 #include <atomic>
 #include <cstdarg>
+#include <cstdio>
 #include <cstring>
 #include <ctime>
 #include <functional>
@@ -238,6 +239,33 @@ W32(SetFilePointer) {
     return uint32_t(r);
 }
 
+W32(SetFilePointerEx) {
+    auto f = file(a[0]);
+    if (!f)
+        return 0;
+    off_t off = off_t((uint64_t(a[2]) << 32) | a[1]);
+    off_t r = lseek(f->fd, off, a[4] == 0 ? SEEK_SET : a[4] == 1 ? SEEK_CUR : SEEK_END);
+    if (r < 0) {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if (a[3]) {
+        wr32(a[3], uint32_t(r));
+        wr32(a[3] + 4, uint32_t(uint64_t(r) >> 32));
+    }
+    return 1;
+}
+
+W32(GetFileSizeEx) {
+    auto f = file(a[0]);
+    struct stat st;
+    if (!f || fstat(f->fd, &st) != 0)
+        return 0;
+    wr32(a[1], uint32_t(st.st_size));
+    wr32(a[1] + 4, uint32_t(uint64_t(st.st_size) >> 32));
+    return 1;
+}
+
 W32(GetFileSize) {
     auto f = file(a[0]);
     struct stat st;
@@ -282,51 +310,79 @@ W32(GetStdHandle) {
 W32(SetStdHandle) { return 1; }
 W32(SetHandleCount) { return a[0]; }
 
-W32(DeleteFileA) {
-    log("DeleteFile %s", cstr(a[0]));
-    if (unlink(vfs_host(cstr(a[0])).c_str()) != 0) {
+uint32_t delete_file(const std::string &name) {
+    log("DeleteFile %s", name.c_str());
+    if (unlink(vfs_host(name).c_str()) != 0) {
         set_last_error(errno_to_win(errno));
         return 0;
     }
     return 1;
 }
 
-W32(CreateDirectoryA) {
-    if (mkdir(vfs_host(cstr(a[0])).c_str(), 0755) != 0) {
+W32(DeleteFileA) { return delete_file(cstr(a[0])); }
+W32(DeleteFileW) { return delete_file(get_wstr(a[0])); }
+
+uint32_t create_directory(const std::string &name) {
+    if (mkdir(vfs_host(name).c_str(), 0755) != 0) {
         set_last_error(errno == EEXIST ? ERROR_ALREADY_EXISTS : errno_to_win(errno));
         return 0;
     }
     return 1;
 }
 
-W32(GetFileAttributesA) {
+W32(CreateDirectoryA) { return create_directory(cstr(a[0])); }
+W32(CreateDirectoryW) { return create_directory(get_wstr(a[0])); }
+
+uint64_t file_time(time_t t) { return uint64_t(t) * 10000000ull + 116444736000000000ull; }
+
+// Fills WIN32_FILE_ATTRIBUTE_DATA when data is non-zero. Returns the attributes, or INVALID_FILE_ATTRIBUTES.
+uint32_t file_attributes(const std::string &name, uint32_t data) {
     struct stat st;
-    std::string host = vfs_host(cstr(a[0]));
-    if (stat(host.c_str(), &st) != 0) {
-        log("GetFileAttributes %s: missing", cstr(a[0]));
+    if (stat(vfs_host(name).c_str(), &st) != 0) {
+        log("GetFileAttributes %s: missing", name.c_str());
         set_last_error(ERROR_FILE_NOT_FOUND);
         return 0xFFFFFFFF;
     }
-    return S_ISDIR(st.st_mode) ? 0x10 : 0x80;
+    uint32_t attrs = S_ISDIR(st.st_mode) ? 0x10 : 0x80;
+    if (data) {
+        wr32(data, attrs);
+        uint64_t ft = file_time(st.st_mtime);
+        for (uint32_t o : {4u, 12u, 20u}) {
+            wr32(data + o, uint32_t(ft));
+            wr32(data + o + 4, uint32_t(ft >> 32));
+        }
+        wr32(data + 28, uint32_t(uint64_t(st.st_size) >> 32));
+        wr32(data + 32, uint32_t(st.st_size));
+    }
+    return attrs;
 }
 
-void fill_find(uint32_t d, const std::string &dir, const std::string &name) {
-    std::memset(ptr(d), 0, 320);
+W32(GetFileAttributesA) { return file_attributes(cstr(a[0]), 0); }
+W32(GetFileAttributesW) { return file_attributes(get_wstr(a[0]), 0); }
+W32(GetFileAttributesExA) { return file_attributes(cstr(a[0]), a[2]) != 0xFFFFFFFF; }
+W32(GetFileAttributesExW) { return file_attributes(get_wstr(a[0]), a[2]) != 0xFFFFFFFF; }
+
+// WIN32_FIND_DATAA, or WIN32_FIND_DATAW when wide.
+void fill_find(uint32_t d, const std::string &dir, const std::string &name, bool wide) {
+    std::memset(ptr(d), 0, wide ? 592 : 320);
     struct stat st = {};
     stat((dir + "/" + name).c_str(), &st);
     wr32(d + 0, S_ISDIR(st.st_mode) ? 0x10 : 0x80);
-    uint64_t ft = uint64_t(st.st_mtime) * 10000000ull + 116444736000000000ull;
+    uint64_t ft = file_time(st.st_mtime);
     for (uint32_t o : {4u, 12u, 20u}) {
         wr32(d + o, uint32_t(ft));
         wr32(d + o + 4, uint32_t(ft >> 32));
     }
     wr32(d + 28, uint32_t(uint64_t(st.st_size) >> 32));
     wr32(d + 32, uint32_t(st.st_size));
-    std::strncpy(reinterpret_cast<char *>(ptr(d + 44)), name.c_str(), 259);
+    if (wide)
+        put_wstr(d + 44, 260, name.substr(0, 259));
+    else
+        std::strncpy(reinterpret_cast<char *>(ptr(d + 44)), name.c_str(), 259);
 }
 
-W32(FindFirstFileA) {
-    std::string pat = vfs_full(cstr(a[0]));
+uint32_t find_first(const std::string &pattern, uint32_t data, bool wide) {
+    std::string pat = vfs_full(pattern);
     size_t s = pat.find_last_of('\\');
     std::string dir_win = pat.substr(0, s), glob = pat.substr(s + 1);
     if (dir_win.size() == 2)
@@ -346,20 +402,29 @@ W32(FindFirstFileA) {
         set_last_error(ERROR_FILE_NOT_FOUND);
         return kInvalidHandle;
     }
-    fill_find(a[1], f->dir, f->names[0]);
+    fill_find(data, f->dir, f->names[0], wide);
     f->next = 1;
     return handle_new(f);
 }
 
-W32(FindNextFileA) {
-    auto f = handle_as<KFind>(a[0]);
+W32(FindFirstFileA) { return find_first(cstr(a[0]), a[1], false); }
+W32(FindFirstFileW) { return find_first(get_wstr(a[0]), a[1], true); }
+// Both info levels share the WIN32_FIND_DATA layout; search filters are not applied.
+W32(FindFirstFileExA) { return find_first(cstr(a[0]), a[2], false); }
+W32(FindFirstFileExW) { return find_first(get_wstr(a[0]), a[2], true); }
+
+uint32_t find_next(uint32_t h, uint32_t data, bool wide) {
+    auto f = handle_as<KFind>(h);
     if (!f || f->next >= f->names.size()) {
         set_last_error(ERROR_NO_MORE_FILES);
         return 0;
     }
-    fill_find(a[1], f->dir, f->names[f->next++]);
+    fill_find(data, f->dir, f->names[f->next++], wide);
     return 1;
 }
+
+W32(FindNextFileA) { return find_next(a[0], a[1], false); }
+W32(FindNextFileW) { return find_next(a[0], a[1], true); }
 
 W32(FindClose) { return ok(handle_close(a[0])); }
 
@@ -524,7 +589,7 @@ W32(GlobalMemoryStatus) {
 // --- process, modules, environment -----------------------------------------------------------------
 
 uint32_t g_exe_base;
-uint32_t g_cmdline, g_env_a, g_env_w;
+uint32_t g_cmdline, g_cmdline_w, g_env_a, g_env_w;
 
 uint32_t guest_string(const std::string &s) {
     uint32_t p = heap_alloc(uint32_t(s.size() + 1), true);
@@ -533,10 +598,137 @@ uint32_t guest_string(const std::string &s) {
 }
 
 W32(GetCommandLineA) { return g_cmdline; }
+W32(GetCommandLineW) { return g_cmdline_w; }
 W32(GetEnvironmentStrings) { return g_env_a; }
 W32(GetEnvironmentStringsW) { return g_env_w; }
 W32(FreeEnvironmentStrings) { return 1; }
 W32(SetEnvironmentVariableA) { return 1; }
+
+W32(EncodePointer) { return a[0]; }
+
+// --- Profile (.ini) files: read-only, re-read on every call -------------------------------------------
+
+using IniSection = std::vector<std::pair<std::string, std::string>>;
+
+std::string trim(const std::string &s) {
+    size_t b = s.find_first_not_of(" \t\r\n"), e = s.find_last_not_of(" \t\r\n");
+    return b == std::string::npos ? std::string() : s.substr(b, e - b + 1);
+}
+
+// Sections in file order; names keep their case and match case-insensitively.
+std::vector<std::pair<std::string, IniSection>> read_ini(std::string file) {
+    if (file.find_first_of("\\/") == std::string::npos)
+        file = "C:\\WINDOWS\\" + file;
+    std::vector<std::pair<std::string, IniSection>> ini;
+    FILE *f = std::fopen(vfs_host(vfs_full(file)).c_str(), "rb");
+    if (!f)
+        return ini;
+    char line[4096];
+    while (std::fgets(line, sizeof(line), f)) {
+        std::string l = trim(line);
+        if (l.empty() || l[0] == ';')
+            continue;
+        if (l[0] == '[') {
+            ini.push_back({trim(l.substr(1, l.find(']') - 1)), {}});
+            continue;
+        }
+        size_t eq = l.find('=');
+        if (!ini.empty())
+            ini.back().second.push_back(eq == std::string::npos ? std::make_pair(l, std::string())
+                                                                : std::make_pair(trim(l.substr(0, eq)), trim(l.substr(eq + 1))));
+    }
+    std::fclose(f);
+    return ini;
+}
+
+const IniSection *ini_section(const std::vector<std::pair<std::string, IniSection>> &ini, const std::string &name) {
+    for (auto &[n, sec] : ini)
+        if (lower(n) == lower(name))
+            return &sec;
+    return nullptr;
+}
+
+const std::string *ini_value(const std::vector<std::pair<std::string, IniSection>> &ini, const std::string &app,
+                             const std::string &key) {
+    if (const IniSection *sec = ini_section(ini, app))
+        for (auto &[k, v] : *sec)
+            if (lower(k) == lower(key))
+                return &v;
+    return nullptr;
+}
+
+uint32_t profile_int(uint32_t app, uint32_t key, uint32_t def, uint32_t file, bool wide) {
+    auto str = [&](uint32_t p) { return wide ? get_wstr(p) : std::string(cstr(p)); };
+    const std::string *v = ini_value(read_ini(str(file)), str(app), str(key));
+    return v ? uint32_t(std::strtol(v->c_str(), nullptr, 10)) : def;
+}
+
+// Copies NUL-terminated strings followed by one more NUL. Returns the characters copied without the final
+// NUL, or size - 2 when truncated, as GetPrivateProfileString does.
+uint32_t put_multi(uint32_t out, uint32_t size, const std::vector<std::string> &items, bool wide) {
+    std::string all;
+    for (auto &i : items)
+        all += i + '\0';
+    if (size < 2) {
+        if (size)
+            wide ? wr16(out, 0) : void(*ptr(out) = 0);
+        return 0;
+    }
+    uint32_t r = uint32_t(all.size());
+    if (all.size() + 1 > size) {
+        all.resize(size - 2);
+        all += '\0';
+        r = size - 2;
+    }
+    all += '\0';
+    for (size_t i = 0; i < all.size(); i++)
+        wide ? wr16(out + 2 * uint32_t(i), uint8_t(all[i])) : void(ptr(out)[i] = uint8_t(all[i]));
+    return r;
+}
+
+uint32_t profile_string(const uint32_t *a, bool wide) {
+    auto str = [&](uint32_t p) { return wide ? get_wstr(p) : std::string(cstr(p)); };
+    auto ini = read_ini(str(a[5]));
+    uint32_t out = a[3], size = a[4];
+    std::vector<std::string> list;
+    if (!a[0]) {
+        for (auto &[n, sec] : ini)
+            list.push_back(n);
+        return put_multi(out, size, list, wide);
+    }
+    if (!a[1]) {
+        if (const IniSection *sec = ini_section(ini, str(a[0])))
+            for (auto &[k, v] : *sec)
+                list.push_back(k);
+        return put_multi(out, size, list, wide);
+    }
+    const std::string *v = ini_value(ini, str(a[0]), str(a[1]));
+    std::string r = v ? *v : trim(str(a[2]));
+    if (!size)
+        return 0;
+    if (r.size() + 1 > size)
+        r.resize(size - 1);
+    wide ? put_wstr(out, size, r) : put_str(out, size, r);
+    return uint32_t(r.size());
+}
+
+W32(GetPrivateProfileIntA) { return profile_int(a[0], a[1], a[2], a[3], false); }
+W32(GetPrivateProfileIntW) { return profile_int(a[0], a[1], a[2], a[3], true); }
+W32(GetPrivateProfileStringA) { return profile_string(a, false); }
+W32(GetPrivateProfileStringW) { return profile_string(a, true); }
+
+uint32_t profile_section(const uint32_t *a, bool wide) {
+    auto str = [&](uint32_t p) { return wide ? get_wstr(p) : std::string(cstr(p)); };
+    auto ini = read_ini(str(a[3]));
+    std::vector<std::string> list;
+    if (const IniSection *sec = ini_section(ini, str(a[0])))
+        for (auto &[k, v] : *sec)
+            list.push_back(k + "=" + v);
+    return put_multi(a[1], a[2], list, wide);
+}
+
+W32(GetPrivateProfileSectionA) { return profile_section(a, false); }
+W32(GetPrivateProfileSectionW) { return profile_section(a, true); }
 
 W32(GetStartupInfoA) {
     std::memset(ptr(a[0]), 0, 68);
@@ -579,10 +771,10 @@ Module *module_for_handle(uint32_t h) {
     return m && m->base == h ? m : nullptr;
 }
 
-W32(GetModuleHandleA) {
-    if (!a[0])
+uint32_t module_handle(uint32_t name_ptr, bool wide) {
+    if (!name_ptr)
         return g_exe_base;
-    std::string name = cstr(a[0]);
+    std::string name = wide ? get_wstr(name_ptr) : cstr(name_ptr);
     Module *m = find_module(name);
     if (!m && hle_is_native_dll(lower(name).find('.') == std::string::npos ? lower(name) + ".dll" : lower(name)))
         m = load_library(name);
@@ -594,25 +786,48 @@ W32(GetModuleHandleA) {
     return m->base;
 }
 
-W32(GetModuleFileNameA) {
-    Module *m = module_for_handle(a[0]);
+W32(GetModuleHandleA) { return module_handle(a[0], false); }
+W32(GetModuleHandleW) { return module_handle(a[0], true); }
+
+// GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS (4) takes an address in the module instead of a name.
+uint32_t module_handle_ex(uint32_t flags, uint32_t name, uint32_t out, bool wide) {
+    uint32_t h;
+    if (flags & 4) {
+        Module *m = module_at(name);
+        h = m ? m->base : 0;
+        if (!h)
+            set_last_error(126);
+    } else {
+        h = module_handle(name, wide);
+    }
+    if (out)
+        wr32(out, h);
+    return h != 0;
+}
+
+W32(GetModuleHandleExA) { return module_handle_ex(a[0], a[1], a[2], false); }
+W32(GetModuleHandleExW) { return module_handle_ex(a[0], a[1], a[2], true); }
+
+uint32_t module_file_name(uint32_t h, uint32_t out, uint32_t n, bool wide) {
+    Module *m = module_for_handle(h);
     if (!m)
         return 0;
     std::string p = std::string(kGameDirWin) + "\\" + m->name;
     if (m == module_at(g_exe_base))
         p = std::string(kGameDirWin) + "\\gta_sa.exe";
-    uint32_t r = put_str(a[1], a[2], p);
-    if (r >= a[2]) { // truncate like Windows
-        std::memcpy(ptr(a[1]), p.c_str(), a[2]);
-        if (a[2])
-            ptr(a[1])[a[2] - 1] = 0;
-        return a[2];
+    if (p.size() + 1 > n) { // truncate like Windows
+        p.resize(n ? n - 1 : 0);
+        if (n)
+            wide ? put_wstr(out, n, p) : put_str(out, n, p);
+        return n;
     }
-    return r;
+    return wide ? put_wstr(out, n, p) : put_str(out, n, p);
 }
 
-W32(LoadLibraryA) {
-    std::string name = cstr(a[0]);
+W32(GetModuleFileNameA) { return module_file_name(a[0], a[1], a[2], false); }
+W32(GetModuleFileNameW) { return module_file_name(a[0], a[1], a[2], true); }
+
+uint32_t load_library_named(const std::string &name) {
     Module *m = load_library(name);
     log("LoadLibrary %s -> %08x", name.c_str(), m ? m->base : 0);
     if (!m) {
@@ -623,14 +838,31 @@ W32(LoadLibraryA) {
     return m->base;
 }
 
+W32(LoadLibraryA) { return load_library_named(cstr(a[0])); }
+W32(LoadLibraryW) { return load_library_named(get_wstr(a[0])); }
+// Flags such as LOAD_LIBRARY_AS_DATAFILE are ignored: the module is loaded normally.
+W32(LoadLibraryExA) { return load_library_named(cstr(a[0])); }
+W32(LoadLibraryExW) { return load_library_named(get_wstr(a[0])); }
+W32(FlushInstructionCache) { return 1; }
+W32(AreFileApisANSI) { return 1; }
+W32(GetConsoleMode) {
+    set_last_error(6); // ERROR_INVALID_HANDLE: no console
+    return 0;
+}
+W32(GetConsoleCP) { return 437; }
+
 W32(FreeLibrary) { return 1; }
 
 W32(GetProcAddress) {
     Module *m = module_for_handle(a[0]);
     if (!m)
         return 0;
-    uint32_t r = a[1] < 0x10000 ? get_proc_ordinal(*m, uint16_t(a[1])) : get_proc(*m, cstr(a[1]));
-    log("GetProcAddress %s!%s -> %08x", m->name.c_str(), a[1] < 0x10000 ? "#" : cstr(a[1]), r);
+    std::string name = a[1] < 0x10000 ? "#" + std::to_string(a[1]) : cstr(a[1]);
+    // Like Windows, report functions the native DLLs lack as missing so callers can fall back.
+    uint32_t r = m->native && !hle_has(m->name, name) ? 0
+                 : a[1] < 0x10000                     ? get_proc_ordinal(*m, uint16_t(a[1]))
+                                                      : get_proc(*m, cstr(a[1]));
+    log("GetProcAddress %s!%s -> %08x", m->name.c_str(), name.c_str(), r);
     if (!r)
         set_last_error(127);
     return r;
@@ -859,6 +1091,47 @@ W32(InterlockedExchange) {
     return __atomic_exchange_n(reinterpret_cast<uint32_t *>(ptr(a[0])), a[1], __ATOMIC_SEQ_CST);
 }
 
+// Interlocked singly linked lists: the 8-byte header holds the first entry, depth and sequence.
+W32(InitializeSListHead) {
+    wr32(a[0], 0);
+    wr32(a[0] + 4, 0);
+    return 0;
+}
+W32(InterlockedFlushSList) {
+    return uint32_t(__atomic_exchange_n(reinterpret_cast<uint64_t *>(ptr(a[0])), 0, __ATOMIC_SEQ_CST));
+}
+
+// Slim reader/writer locks in their guest word: bit 0 is the writer, readers count in steps of 2.
+std::atomic<uint32_t> &srw(uint32_t a) { return *reinterpret_cast<std::atomic<uint32_t> *>(ptr(a)); }
+bool srw_try_exclusive(uint32_t a) {
+    uint32_t z = 0;
+    return srw(a).compare_exchange_strong(z, 1, std::memory_order_acquire);
+}
+bool srw_try_shared(uint32_t a) {
+    uint32_t v = srw(a).load(std::memory_order_relaxed);
+    return !(v & 1) && srw(a).compare_exchange_strong(v, v + 2, std::memory_order_acquire);
+}
+W32(AcquireSRWLockExclusive) {
+    while (!srw_try_exclusive(a[0]))
+        std::this_thread::yield();
+    return 0;
+}
+W32(AcquireSRWLockShared) {
+    while (!srw_try_shared(a[0]))
+        std::this_thread::yield();
+    return 0;
+}
+W32(TryAcquireSRWLockExclusive) { return srw_try_exclusive(a[0]); }
+W32(TryAcquireSRWLockShared) { return srw_try_shared(a[0]); }
+W32(ReleaseSRWLockExclusive) {
+    srw(a[0]).store(0, std::memory_order_release);
+    return 0;
+}
+W32(ReleaseSRWLockShared) {
+    srw(a[0]).fetch_sub(2, std::memory_order_release);
+    return 0;
+}
+
 // TLS slots live in the TEB like on Windows, so fs:-relative reads by guest code also work.
 std::mutex g_tls_m;
 uint64_t g_tls_used;
@@ -900,6 +1173,11 @@ uint64_t now_ns() {
 }
 
 W32(GetTickCount) { return uint32_t(now_ns() / 1000000) + 10000000; }
+W32(GetTickCount64) {
+    uint64_t t = now_ns() / 1000000 + 10000000;
+    c.gpr[R_EDX] = uint32_t(t >> 32);
+    return uint32_t(t);
+}
 W32(QueryPerformanceFrequency) {
     wr32(a[0], 10000000);
     wr32(a[0] + 4, 0);
@@ -1275,6 +1553,20 @@ W32(SizeofResource) { return a[1] ? rd32(a[1] + 4) : 0; }
 #define D(name, n) {"kernel32.dll", #name, name, n}
 #define DA(name, fn, n) {"kernel32.dll", name, fn, n}
 
+// Locale-name variants: every locale is en-US, so the name is dropped and the LCID form does the work.
+W32(LCMapStringEx) {
+    uint32_t b[6] = {0x409, a[1], a[2], a[3], a[4], a[5]};
+    return LCMapStringW(c, b);
+}
+W32(CompareStringEx) {
+    uint32_t b[6] = {0x409, a[1], a[2], a[3], a[4], a[5]};
+    return CompareStringW(c, b);
+}
+W32(GetLocaleInfoEx) {
+    uint32_t b[4] = {0x409, a[1], a[2], a[3]};
+    return GetLocaleInfoW(c, b);
+}
+
 const HleDef kDefs[] = {
     D(CreateFileA, 7), D(CreateFileW, 7), D(ReadFile, 5), D(WriteFile, 5), D(GetOverlappedResult, 4),
     D(SetFilePointer, 4), D(GetFileSize, 2), D(GetFileType, 1), D(FlushFileBuffers, 1), D(SetEndOfFile, 1),
@@ -1283,6 +1575,9 @@ const HleDef kDefs[] = {
     D(GetFullPathNameA, 4), D(GetCurrentDirectoryA, 2), D(SetCurrentDirectoryA, 1), D(GetDiskFreeSpaceA, 5),
     D(GetVolumeInformationA, 8), D(GetDriveTypeA, 1), D(GetLogicalDriveStringsA, 2), D(GetSystemDirectoryA, 2),
     D(CreateFileMappingA, 6), D(MapViewOfFile, 5), D(UnmapViewOfFile, 1),
+    D(SetFilePointerEx, 5), D(GetFileSizeEx, 2), D(DeleteFileW, 1), D(CreateDirectoryW, 2),
+    D(GetFileAttributesW, 1), D(GetFileAttributesExA, 3), D(GetFileAttributesExW, 3), D(FindFirstFileW, 2),
+    D(FindFirstFileExA, 6), D(FindFirstFileExW, 6), D(FindNextFileW, 2), D(AreFileApisANSI, 0),
 
     D(VirtualAlloc, 4), D(VirtualFree, 3), D(VirtualProtect, 4), D(VirtualQuery, 3),
     DA("IsBadReadPtr", IsBadPtr, 2), DA("IsBadWritePtr", IsBadPtr, 2), DA("IsBadCodePtr", IsBadPtr, 1),
@@ -1293,7 +1588,13 @@ const HleDef kDefs[] = {
     DA("GetEnvironmentStringsA", GetEnvironmentStrings, 0), D(GetEnvironmentStringsW, 0),
     DA("FreeEnvironmentStringsA", FreeEnvironmentStrings, 1), DA("FreeEnvironmentStringsW", FreeEnvironmentStrings, 1),
     D(SetEnvironmentVariableA, 2), D(GetStartupInfoA, 1), D(GetVersionExA, 1), D(GetVersion, 0), D(GetSystemInfo, 1),
-    D(IsProcessorFeaturePresent, 1), D(GetModuleHandleA, 1), D(GetModuleFileNameA, 3), D(LoadLibraryA, 1),
+    D(IsProcessorFeaturePresent, 1), D(GetModuleHandleA, 1), D(GetModuleHandleW, 1), D(GetModuleFileNameA, 3),
+    D(GetModuleFileNameW, 3), D(LoadLibraryA, 1), D(LoadLibraryW, 1), D(EncodePointer, 1),
+    DA("DecodePointer", EncodePointer, 1), DA("GetStartupInfoW", GetStartupInfoA, 1), D(GetCommandLineW, 0),
+    D(GetModuleHandleExA, 3), D(GetModuleHandleExW, 3), D(LoadLibraryExA, 3), D(LoadLibraryExW, 3),
+    D(FlushInstructionCache, 3), D(GetConsoleMode, 2), D(GetConsoleCP, 0), DA("GetConsoleOutputCP", GetConsoleCP, 0),
+    D(GetPrivateProfileIntA, 4), D(GetPrivateProfileIntW, 4), D(GetPrivateProfileStringA, 6),
+    D(GetPrivateProfileStringW, 6), D(GetPrivateProfileSectionA, 4), D(GetPrivateProfileSectionW, 4),
     D(FreeLibrary, 1), D(GetProcAddress, 2), D(GetCurrentProcess, 0), D(GetCurrentProcessId, 0),
     D(GetCurrentThread, 0), D(GetCurrentThreadId, 0), D(ExitProcess, 1), D(TerminateProcess, 2),
     D(FatalAppExitA, 2), D(SetErrorMode, 1), D(SetConsoleCtrlHandler, 2), D(OutputDebugStringA, 1),
@@ -1307,11 +1608,20 @@ const HleDef kDefs[] = {
     D(EnterCriticalSection, 1), D(LeaveCriticalSection, 1), D(InterlockedIncrement, 1),
     D(InterlockedDecrement, 1), D(InterlockedExchange, 2), D(TlsAlloc, 0), D(TlsFree, 1), D(TlsGetValue, 1),
     D(TlsSetValue, 2),
+    DA("FlsAlloc", TlsAlloc, 1), DA("FlsFree", TlsFree, 1), DA("FlsGetValue", TlsGetValue, 1),
+    DA("FlsSetValue", TlsSetValue, 2), DA("InitializeCriticalSectionEx", InitializeCriticalSectionAndSpinCount, 3),
+    DA("CreateEventW", CreateEventA, 4), DA("CreateSemaphoreW", CreateSemaphoreA, 4),
+    DA("CreateMutexW", CreateMutexA, 3), D(InitializeSListHead, 1), D(InterlockedFlushSList, 1),
+    D(AcquireSRWLockExclusive, 1), D(AcquireSRWLockShared, 1), D(TryAcquireSRWLockExclusive, 1),
+    D(TryAcquireSRWLockShared, 1), D(ReleaseSRWLockExclusive, 1), D(ReleaseSRWLockShared, 1),
 
     D(GetTickCount, 0), D(QueryPerformanceFrequency, 1), D(QueryPerformanceCounter, 1), D(GetLocalTime, 1),
-    D(GetSystemTimeAsFileTime, 1), D(GetTimeZoneInformation, 1), D(GetDateFormatA, 6), D(GetTimeFormatA, 6),
+    D(GetSystemTimeAsFileTime, 1), DA("GetSystemTimePreciseAsFileTime", GetSystemTimeAsFileTime, 1),
+    D(GetTickCount64, 0), D(GetTimeZoneInformation, 1), D(GetDateFormatA, 6), D(GetTimeFormatA, 6),
 
     D(GetACP, 0), D(GetOEMCP, 0), D(IsValidCodePage, 1), D(IsValidLocale, 2), D(EnumSystemLocalesA, 2),
+    DA("EnumSystemLocalesW", EnumSystemLocalesA, 2), D(LCMapStringEx, 9), D(CompareStringEx, 9),
+    D(GetLocaleInfoEx, 4),
     D(GetUserDefaultLCID, 0), DA("GetSystemDefaultLCID", GetUserDefaultLCID, 0), D(GetCPInfo, 2),
     D(GetLocaleInfoA, 4), D(GetLocaleInfoW, 4), D(GetStringTypeA, 5), D(GetStringTypeW, 4), D(LCMapStringA, 6),
     D(LCMapStringW, 6), D(CompareStringA, 6), D(CompareStringW, 6), D(MultiByteToWideChar, 6),
@@ -1325,6 +1635,8 @@ const HleDef kDefs[] = {
 void kernel32_init(uint32_t exe_base, const std::string &cmdline) {
     g_exe_base = exe_base;
     g_cmdline = guest_string(cmdline);
+    g_cmdline_w = heap_alloc(uint32_t(cmdline.size() + 1) * 2, true);
+    put_wstr(g_cmdline_w, uint32_t(cmdline.size() + 1), cmdline);
     std::string env = std::string("PATH=C:\\WINDOWS\\system32;C:\\WINDOWS") + '\0' + "SystemRoot=C:\\WINDOWS" + '\0' +
                       "TEMP=C:\\TEMP" + '\0' + '\0';
     g_env_a = heap_alloc(uint32_t(env.size()), true);

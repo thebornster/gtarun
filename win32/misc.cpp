@@ -1,4 +1,4 @@
-// Small DLLs: advapi32 (registry), winmm, gdi32, ole32, ws2_32.
+// Small DLLs: advapi32 (registry), winmm, gdi32, ole32, ws2_32, shlwapi.
 #include "win32.h"
 
 #include <mach/mach_time.h>
@@ -153,6 +153,79 @@ W32(sock_fail) { return 0xFFFFFFFF; }
 W32(ws_htons) { return ((a[0] & 0xFF) << 8) | ((a[0] >> 8) & 0xFF); }
 W32(ws_inet_addr) { return 0xFFFFFFFF; }
 
+// --- shlwapi path and string helpers -----------------------------------------------------------------
+
+constexpr uint32_t kMaxPath = 260;
+
+std::string get_str(uint32_t p, bool wide) { return p ? wide ? get_wstr(p) : std::string(cstr(p)) : std::string(); }
+void set_str(uint32_t p, const std::string &s, bool wide) { wide ? put_wstr(p, kMaxPath, s) : put_str(p, kMaxPath, s); }
+
+// Offset of the extension's dot in the last path component, or npos.
+size_t extension_at(const std::string &s) {
+    size_t dot = s.find_last_of('.'), sep = s.find_last_of("\\/ ");
+    return dot != std::string::npos && (sep == std::string::npos || dot > sep) ? dot : std::string::npos;
+}
+
+std::string path_append(std::string dir, std::string more) {
+    while (!more.empty() && (more[0] == '\\' || more[0] == '/'))
+        more.erase(0, 1);
+    if (!dir.empty() && dir.back() != '\\' && dir.back() != '/' && !more.empty())
+        dir += '\\';
+    return dir + more;
+}
+
+uint32_t path_append_fn(const uint32_t *a, bool wide) {
+    std::string r = path_append(get_str(a[0], wide), get_str(a[1], wide));
+    if (r.size() >= kMaxPath)
+        return 0;
+    set_str(a[0], r, wide);
+    return 1;
+}
+W32(PathAppendA) { return path_append_fn(a, false); }
+W32(PathAppendW) { return path_append_fn(a, true); }
+
+uint32_t path_combine_fn(const uint32_t *a, bool wide) {
+    std::string more = get_str(a[2], wide);
+    bool absolute = more.size() >= 2 && (more[1] == ':' || (more[0] == '\\' && more[1] == '\\'));
+    std::string r = absolute ? more : path_append(get_str(a[1], wide), more);
+    if (r.size() >= kMaxPath)
+        return 0;
+    set_str(a[0], r, wide);
+    return a[0];
+}
+W32(PathCombineA) { return path_combine_fn(a, false); }
+W32(PathCombineW) { return path_combine_fn(a, true); }
+
+uint32_t path_remove_file_spec_fn(uint32_t p, bool wide) {
+    std::string s = get_str(p, wide);
+    size_t sep = s.find_last_of("\\/");
+    std::string r = sep == std::string::npos ? std::string() : s.substr(0, sep == 2 && s[1] == ':' ? 3 : sep);
+    set_str(p, r, wide);
+    return r != s;
+}
+W32(PathRemoveFileSpecA) { return path_remove_file_spec_fn(a[0], false); }
+W32(PathRemoveFileSpecW) { return path_remove_file_spec_fn(a[0], true); }
+
+uint32_t path_rename_extension_fn(const uint32_t *a, bool wide) {
+    std::string s = get_str(a[0], wide);
+    size_t dot = extension_at(s);
+    std::string r = (dot == std::string::npos ? s : s.substr(0, dot)) + get_str(a[1], wide);
+    if (r.size() >= kMaxPath)
+        return 0;
+    set_str(a[0], r, wide);
+    return 1;
+}
+W32(PathRenameExtensionA) { return path_rename_extension_fn(a, false); }
+W32(PathRenameExtensionW) { return path_rename_extension_fn(a, true); }
+
+W32(StrStrIA) {
+    if (!a[0] || !a[1])
+        return 0;
+    std::string h = lower(cstr(a[0])), n = lower(cstr(a[1]));
+    size_t at = h.find(n);
+    return at == std::string::npos ? 0 : a[0] + uint32_t(at);
+}
+
 const HleDef kDefs[] = {
     {"advapi32.dll", "RegOpenKeyExA", RegOpenKeyExA, 5},
     {"advapi32.dll", "RegOpenKeyA", RegOpenKeyA, 3},
@@ -168,6 +241,15 @@ const HleDef kDefs[] = {
     {"ole32.dll", "CoInitialize", CoInitialize, 1},
     {"ole32.dll", "CoUninitialize", CoUninitialize, 0},
     {"ole32.dll", "CoCreateInstance", CoCreateInstance, 5},
+    {"shlwapi.dll", "PathAppendA", PathAppendA, 2},
+    {"shlwapi.dll", "PathAppendW", PathAppendW, 2},
+    {"shlwapi.dll", "PathCombineA", PathCombineA, 3},
+    {"shlwapi.dll", "PathCombineW", PathCombineW, 3},
+    {"shlwapi.dll", "PathRemoveFileSpecA", PathRemoveFileSpecA, 1},
+    {"shlwapi.dll", "PathRemoveFileSpecW", PathRemoveFileSpecW, 1},
+    {"shlwapi.dll", "PathRenameExtensionA", PathRenameExtensionA, 2},
+    {"shlwapi.dll", "PathRenameExtensionW", PathRenameExtensionW, 2},
+    {"shlwapi.dll", "StrStrIA", StrStrIA, 2},
     {"ws2_32.dll", "#115", WSAStartup, 2},
     {"ws2_32.dll", "#116", WSACleanup, 0},
     {"ws2_32.dll", "#111", WSAGetLastError, 0},

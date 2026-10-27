@@ -6,12 +6,17 @@
 #include "input.h"
 
 #include <SDL3/SDL.h>
+#include <crt_externs.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cstring>
 #include <deque>
 #include <map>
 #include <mutex>
+#include <thread>
 
 namespace w32 {
 
@@ -189,11 +194,28 @@ uint32_t hwnd_of(SDL_WindowID id) {
     return it == g_by_sdl.end() ? 0 : it->second;
 }
 
+// GTARUN_PROFILE=<dir>: F11 records 15 s of this process with sample(1) into that directory.
+void capture_profile() {
+    static const char *dir = getenv("GTARUN_PROFILE");
+    if (!dir)
+        return;
+    std::string pid = std::to_string(getpid());
+    std::string file = std::string(dir) + "/gtarun-" + pid + "-" + std::to_string(time(nullptr)) + ".txt";
+    const char *argv[] = {"/usr/bin/sample", pid.c_str(), "15", "-file", file.c_str(), nullptr};
+    pid_t child;
+    if (posix_spawn(&child, argv[0], nullptr, nullptr, const_cast<char **>(argv), *_NSGetEnviron()) != 0)
+        return;
+    std::fprintf(stderr, "profiling to %s\n", file.c_str());
+    std::thread([child] { waitpid(child, nullptr, 0); }).detach();
+}
+
 void translate(const SDL_Event &e) {
     switch (e.type) {
     case SDL_EVENT_KEY_DOWN:
     case SDL_EVENT_KEY_UP: {
         bool down = e.type == SDL_EVENT_KEY_DOWN;
+        if (down && !e.key.repeat && e.key.scancode == SDL_SCANCODE_F11)
+            capture_profile();
         KeyMap k = key_map(e.key.scancode);
         if (!k.dik)
             return;

@@ -5,3 +5,10 @@ reports/
 .DS_Store
 reflections/
 tools/tehran/data/
+third_party/*
+!third_party/meson-arm64-native.ini
+!third_party/dxvk
+*.dxvk-cache
+*.log
+__pycache__/
+*.jitcache

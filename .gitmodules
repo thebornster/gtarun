@@ -1,0 +1,4 @@
+[submodule "third_party/dxvk"]
+	path = third_party/dxvk
+	url = https://github.com/generalsx-project/dxvk.git
+	branch = generalsx-macos-v2.6

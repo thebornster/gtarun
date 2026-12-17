@@ -324,8 +324,16 @@ void translate(const SDL_Event &e) {
         post(h, WM_ACTIVATE, on, 0);
         post(h, on ? WM_SETFOCUS : WM_KILLFOCUS, 0, 0);
         std::lock_guard<std::mutex> l(g_m);
-        if (Window *w = window(h))
+        if (Window *w = window(h)) {
             apply_mouse_mode(*w);
+            // The first focused window goes fullscreen unless GTARUN_FULLSCREEN=0. Switching before the app is
+            // active leaves macOS sending the keyboard to the terminal.
+            static bool start_fullscreen = !getenv("GTARUN_FULLSCREEN") || *getenv("GTARUN_FULLSCREEN") != '0';
+            if (on && start_fullscreen) {
+                start_fullscreen = false;
+                set_fullscreen(*w, true);
+            }
+        }
         break;
     }
     case SDL_EVENT_WINDOW_RESIZED: {
@@ -359,6 +367,8 @@ void translate(const SDL_Event &e) {
         break;
     }
     case SDL_EVENT_WINDOW_CLOSE_REQUESTED: post(hwnd_of(e.window.windowID), WM_CLOSE, 0, 0); break;
+    case SDL_EVENT_GAMEPAD_ADDED:
+    case SDL_EVENT_GAMEPAD_REMOVED: xinput_device_event(e); break;
     default: break;
     }
 }
@@ -375,7 +385,7 @@ void pump() {
 bool sdl_init() {
     if (g_sdl)
         return true;
-    if (!SDL_Init(SDL_INIT_VIDEO)) {
+    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
         std::fprintf(stderr, "user32: SDL_Init failed (%s); windows are not shown\n", SDL_GetError());
         return false;
     }
@@ -473,12 +483,6 @@ W32(ShowWindow) {
         }
         SDL_ShowWindow(w->sdl);
         SDL_RaiseWindow(w->sdl);
-        // GTARUN_FULLSCREEN=1 starts the first shown window in fullscreen.
-        static bool start_fullscreen = getenv("GTARUN_FULLSCREEN") && *getenv("GTARUN_FULLSCREEN") == '1';
-        if (start_fullscreen) {
-            start_fullscreen = false;
-            set_fullscreen(*w, true);
-        }
     }
     log("ShowWindow %08x %u", a[0], a[1]);
     if (!was && a[1] != 7 && a[1] != 8 && a[1] != 4) { // not SW_SHOWMINNOACTIVE/SHOWNA/SHOWNOACTIVATE
@@ -600,6 +604,27 @@ W32(GetClientRect) {
     return 1;
 }
 
+// One monitor: the desktop, which is also the work area.
+constexpr uint32_t kMonitor = 0x00020000;
+W32(MonitorFromWindow) { return kMonitor; }
+W32(GetMonitorInfoW) {
+    int w, h;
+    desktop_size(&w, &h);
+    put_rect(a[1] + 4, 0, 0, w, h);
+    put_rect(a[1] + 20, 0, 0, w, h);
+    wr32(a[1] + 36, 1); // MONITORINFOF_PRIMARY
+    if (rd32(a[1]) >= 104) // MONITORINFOEXW
+        put_wstr(a[1] + 40, 32, "\\\\.\\DISPLAY1");
+    return 1;
+}
+W32(BeginPaint) {
+    std::memset(ptr(a[1]), 0, 64);
+    return 1;
+}
+W32(EndPaint) { return 1; }
+W32(FillRect) { return 1; }
+W32(InvalidateRect) { return 1; }
+
 W32(GetWindowRect) {
     if (a[0] == kDesktop)
         return GetClientRect(c, a);
@@ -685,6 +710,9 @@ W32(GetForegroundWindow) {
             return h;
     return 0;
 }
+
+// The game's windows all belong to one thread, so its active window is the focused one.
+W32(GetActiveWindow) { return GetForegroundWindow(c, a); }
 
 W32(IsWindow) {
     std::lock_guard<std::mutex> l(g_m);
@@ -884,9 +912,9 @@ const HleDef kDefs[] = {
     D(RegisterClassA, 1), D(CreateWindowExA, 12), D(DefWindowProcA, 4), D(DestroyWindow, 1), D(ShowWindow, 2),
     D(UpdateWindow, 1), D(SetWindowTextA, 2), D(IsIconic, 1), D(GetMenu, 1), D(SetForegroundWindow, 1),
     D(SetFocus, 1), D(FindWindowA, 2), D(GetWindowLongA, 2), D(SetWindowLongA, 3), D(GetClientRect, 2),
-    D(GetWindowRect, 2), D(GetDesktopWindow, 0), D(SetWindowPos, 7), D(GetWindowPlacement, 2), D(AdjustWindowRect, 3),
+    D(GetWindowRect, 2), D(MonitorFromWindow, 2), D(GetMonitorInfoW, 2), D(BeginPaint, 2), D(EndPaint, 2), D(FillRect, 3), D(InvalidateRect, 3), D(GetDesktopWindow, 0), D(SetWindowPos, 7), D(GetWindowPlacement, 2), D(AdjustWindowRect, 3),
     D(AdjustWindowRectEx, 4), D(ClientToScreen, 2), D(ScreenToClient, 2), D(MapWindowPoints, 4), D(GetCursorPos, 1),
-    D(GetKeyboardState, 1), D(GetForegroundWindow, 0), D(IsWindow, 1), D(MessageBoxW, 4), {"user32.dll", "GetWindowLongW", GetWindowLongA, 2},
+    D(GetKeyboardState, 1), D(GetForegroundWindow, 0), D(GetActiveWindow, 0), D(IsWindow, 1), D(MessageBoxW, 4), {"user32.dll", "GetWindowLongW", GetWindowLongA, 2},
     {"user32.dll", "SetWindowLongW", SetWindowLongA, 3}, {"user32.dll", "LoadIconW", LoadIconA, 2},
     {"user32.dll", "LoadCursorW", LoadCursorA, 2}, D(PeekMessageA, 5), D(TranslateMessage, 1),
     D(DispatchMessageA, 1), D(SendMessageA, 4), D(PostMessageA, 4), D(GetMessageA, 4), D(PostQuitMessage, 1), D(SetTimer, 4), D(LoadIconA, 2),

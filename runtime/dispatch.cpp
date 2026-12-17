@@ -72,6 +72,11 @@ void on_signal(int sig, siginfo_t *si, void *) {
         n = std::snprintf(buf, sizeof(buf), "  eax=%08x ecx=%08x edx=%08x ebx=%08x esp=%08x ebp=%08x esi=%08x edi=%08x fs=%08x\n",
                           c.gpr[0], c.gpr[1], c.gpr[2], c.gpr[3], c.gpr[4], c.gpr[5], c.gpr[6], c.gpr[7], c.fs_base);
         write(2, buf, size_t(n));
+        auto rd = [&](uint32_t g) { return g < kGuestSpan - 4 ? *reinterpret_cast<uint32_t *>(g_mem + g) : 0u; };
+        n = std::snprintf(buf, sizeof(buf), "  [ecx+20]=%08x stack: %08x %08x %08x %08x %08x %08x %08x %08x\n",
+                          rd(c.gpr[1] + 0x20), rd(c.gpr[4]), rd(c.gpr[4] + 4), rd(c.gpr[4] + 8), rd(c.gpr[4] + 12),
+                          rd(c.gpr[4] + 16), rd(c.gpr[4] + 20), rd(c.gpr[4] + 24), rd(c.gpr[4] + 28));
+        write(2, buf, size_t(n));
     }
     _exit(5);
 }

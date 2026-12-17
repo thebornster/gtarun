@@ -1,6 +1,8 @@
 // Small DLLs: advapi32 (registry), winmm, gdi32, ole32, ws2_32, shlwapi, shell32, and the few msvcrt and
 // msacm32 functions BASS imports.
 #include "win32.h"
+#include "dispatch.h"
+#include "heap.h"
 
 #include <mach/mach_time.h>
 
@@ -8,6 +10,7 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <vector>
 
 namespace w32 {
 
@@ -124,6 +127,7 @@ W32(timeGetDevCaps) {
 // --- gdi32, ole32 ----------------------------------------------------------------------------------
 
 W32(DeleteObject) { return 1; }
+W32(GetStockObject) { return 0x00030000 + a[0]; }
 W32(CoInitialize) { return 0; }
 W32(CoUninitialize) { return 0; }
 W32(CoCreateInstance) {
@@ -226,6 +230,17 @@ uint32_t path_rename_extension_fn(const uint32_t *a, bool wide) {
 W32(PathRenameExtensionA) { return path_rename_extension_fn(a, false); }
 W32(PathRenameExtensionW) { return path_rename_extension_fn(a, true); }
 
+W32(PathFindFileNameW) {
+    uint32_t name = a[0];
+    for (uint32_t p = a[0]; uint16_t ch = rd16(p); p += 2)
+        if ((ch == '\\' || ch == '/' || ch == ':') && rd16(p + 2))
+            name = p + 2;
+    return name;
+}
+W32(PathIsRelativeA) {
+    const char *p = cstr(a[0]);
+    return !p || !(p[0] == '\\' || (p[0] && p[1] == ':'));
+}
 W32(SHSetValueA) { return 0; } // settings are not persisted
 
 W32(StrStrIA) {
@@ -254,7 +269,88 @@ uint32_t folder_path(uint32_t csidl, uint32_t out, bool wide) {
 W32(SHGetFolderPathA) { return folder_path(a[1], a[4], false); }
 W32(SHGetFolderPathW) { return folder_path(a[1], a[4], true); }
 
+// One LocalAlloc block: the argv pointers, then the strings. Quotes group, \" is a literal quote.
+W32(CommandLineToArgvW) {
+    std::string cmd = get_wstr(a[0]);
+    std::vector<std::string> args;
+    size_t i = 0;
+    while (i < cmd.size()) {
+        while (i < cmd.size() && (cmd[i] == ' ' || cmd[i] == '\t'))
+            i++;
+        if (i == cmd.size())
+            break;
+        std::string arg;
+        bool quoted = false;
+        for (; i < cmd.size() && (quoted || (cmd[i] != ' ' && cmd[i] != '\t')); i++) {
+            if (cmd[i] == '\\' && i + 1 < cmd.size() && cmd[i + 1] == '"')
+                arg += cmd[++i];
+            else if (cmd[i] == '"')
+                quoted = !quoted;
+            else
+                arg += cmd[i];
+        }
+        args.push_back(arg);
+    }
+    uint32_t size = 4 * uint32_t(args.size() + 1);
+    for (auto &s : args)
+        size += 2 * uint32_t(s.size() + 1);
+    uint32_t block = heap_alloc(size, true), str = block + 4 * uint32_t(args.size() + 1);
+    for (size_t k = 0; k < args.size(); k++) {
+        wr32(block + 4 * uint32_t(k), str);
+        put_wstr(str, uint32_t(args[k].size() + 1), args[k]);
+        str += 2 * uint32_t(args[k].size() + 1);
+    }
+    wr32(a[1], uint32_t(args.size()));
+    return block;
+}
+
 W32(msvcrt_atoi) { return uint32_t(std::atoi(cstr(a[0]))); }
+// CRT startup of MinGW DLLs: static initializers, atexit registration (never run) and memory basics.
+W32(msvcrt_initterm) {
+    for (uint32_t p = a[0]; p < a[1]; p += 4)
+        if (uint32_t fn = rd32(p))
+            call_guest(c, fn, {});
+    return 0;
+}
+W32(msvcrt_onexit) { return a[0]; }
+W32(msvcrt_lock) { return 0; }
+W32(msvcrt_errno) {
+    static uint32_t err = heap_alloc(4, true);
+    return err;
+}
+W32(msvcrt_getenv) { return 0; }
+W32(msvcrt_malloc) { return heap_alloc(a[0], false); }
+W32(msvcrt_calloc) { return heap_alloc(a[0] * a[1], true); }
+W32(msvcrt_free) {
+    if (a[0])
+        heap_free(a[0]);
+    return 0;
+}
+W32(msvcrt_memcpy) {
+    std::memmove(ptr(a[0]), ptr(a[1]), a[2]);
+    return a[0];
+}
+W32(msvcrt_memset) {
+    std::memset(ptr(a[0]), int(a[1]), a[2]);
+    return a[0];
+}
+W32(msvcrt_memchr) {
+    auto *p = static_cast<const uint8_t *>(std::memchr(ptr(a[0]), int(a[1]), a[2]));
+    return p ? uint32_t(p - ptr(0)) : 0;
+}
+W32(msvcrt_strlen) { return uint32_t(std::strlen(cstr(a[0]))); }
+W32(msvcrt_strchr) {
+    const char *p = std::strchr(cstr(a[0]), int(a[1]));
+    return p ? uint32_t(p - cstr(a[0])) + a[0] : 0;
+}
+W32(msvcrt_strncmp) { return uint32_t(std::strncmp(cstr(a[0]), cstr(a[1]), a[2])); }
+W32(msvcrt_wcslen) {
+    uint32_t n = 0;
+    while (rd16(a[0] + 2 * n))
+        n++;
+    return n;
+}
+W32(InitCommonControls) { return 0; }
 W32(mixerOpen) { return 6; }      // MMSYSERR_NODRIVER
 W32(acmStreamSize) { return 5; }  // MMSYSERR_INVALHANDLE: no ACM codecs
 
@@ -271,6 +367,7 @@ const HleDef kDefs[] = {
     {"winmm.dll", "timeEndPeriod", timeEndPeriod, 1},
     {"winmm.dll", "timeGetDevCaps", timeGetDevCaps, 2},
     {"gdi32.dll", "DeleteObject", DeleteObject, 1},
+    {"gdi32.dll", "GetStockObject", GetStockObject, 1},
     {"ole32.dll", "CoInitialize", CoInitialize, 1},
     {"ole32.dll", "CoUninitialize", CoUninitialize, 0},
     {"ole32.dll", "CoCreateInstance", CoCreateInstance, 5},
@@ -283,12 +380,33 @@ const HleDef kDefs[] = {
     {"shlwapi.dll", "PathRenameExtensionA", PathRenameExtensionA, 2},
     {"shlwapi.dll", "PathRenameExtensionW", PathRenameExtensionW, 2},
     {"shlwapi.dll", "StrStrIA", StrStrIA, 2},
+    {"shlwapi.dll", "PathFindFileNameW", PathFindFileNameW, 1},
+    {"shlwapi.dll", "PathIsRelativeA", PathIsRelativeA, 1},
     {"shlwapi.dll", "SHSetValueA", SHSetValueA, 6},
     {"msvcrt.dll", "atoi", msvcrt_atoi, kCdecl},
+    {"msvcrt.dll", "_initterm", msvcrt_initterm, kCdecl},
+    {"msvcrt.dll", "_onexit", msvcrt_onexit, kCdecl},
+    {"msvcrt.dll", "__dllonexit", msvcrt_onexit, kCdecl},
+    {"msvcrt.dll", "_lock", msvcrt_lock, kCdecl},
+    {"msvcrt.dll", "_unlock", msvcrt_lock, kCdecl},
+    {"msvcrt.dll", "_errno", msvcrt_errno, kCdecl},
+    {"msvcrt.dll", "getenv", msvcrt_getenv, kCdecl},
+    {"msvcrt.dll", "malloc", msvcrt_malloc, kCdecl},
+    {"msvcrt.dll", "calloc", msvcrt_calloc, kCdecl},
+    {"msvcrt.dll", "free", msvcrt_free, kCdecl},
+    {"msvcrt.dll", "memcpy", msvcrt_memcpy, kCdecl},
+    {"msvcrt.dll", "memset", msvcrt_memset, kCdecl},
+    {"msvcrt.dll", "memchr", msvcrt_memchr, kCdecl},
+    {"msvcrt.dll", "strlen", msvcrt_strlen, kCdecl},
+    {"msvcrt.dll", "strchr", msvcrt_strchr, kCdecl},
+    {"msvcrt.dll", "strncmp", msvcrt_strncmp, kCdecl},
+    {"msvcrt.dll", "wcslen", msvcrt_wcslen, kCdecl},
     {"winmm.dll", "mixerOpen", mixerOpen, 5},
+    {"comctl32.dll", "#17", InitCommonControls, 0},
     {"msacm32.dll", "acmStreamSize", acmStreamSize, 4},
     {"shell32.dll", "SHGetFolderPathA", SHGetFolderPathA, 5},
     {"shell32.dll", "SHGetFolderPathW", SHGetFolderPathW, 5},
+    {"shell32.dll", "CommandLineToArgvW", CommandLineToArgvW, 2},
     {"ws2_32.dll", "#115", WSAStartup, 2},
     {"ws2_32.dll", "#116", WSACleanup, 0},
     {"ws2_32.dll", "#111", WSAGetLastError, 0},

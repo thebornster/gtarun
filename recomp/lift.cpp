@@ -525,6 +525,9 @@ private:
         b_.CreateStore(pack_eflags(live), ctx_field(offsetof(Ctx, eflags)));
         if (x87_)
             flush_x87();
+        for (int i = 0; i < 8; i++)
+            if (xmm_[i])
+                b_.CreateStore(b_.CreateLoad(b_.getInt128Ty(), xmm_[i]), ctx_field(offsetof(Ctx, xmm) + 16 * i));
     }
 
     void fault(Vector vec) {
@@ -663,6 +666,48 @@ private:
         b_.CreateStore(b_.CreateLoad(b_.getInt16Ty(), fcw_), ctx_field(offsetof(Ctx, fpu_cw)));
     }
 
+    // --- SSE ---------------------------------------------------------------------------------
+    // XMM registers are i128 slots, loaded on first use and written back on exit.
+    void xmm_touch(int i) {
+        if (xmm_[i])
+            return;
+        in_prologue([&] {
+            xmm_[i] = b_.CreateAlloca(b_.getInt128Ty());
+            b_.CreateStore(b_.CreateLoad(b_.getInt128Ty(), ctx_field(offsetof(Ctx, xmm) + 16 * i)), xmm_[i]);
+        });
+    }
+    Value *xmm(int i, Type *ty) {
+        xmm_touch(i);
+        return b_.CreateBitCast(b_.CreateLoad(b_.getInt128Ty(), xmm_[i]), ty);
+    }
+    void set_xmm(int i, Value *v) {
+        xmm_touch(i);
+        b_.CreateStore(b_.CreateBitCast(v, b_.getInt128Ty()), xmm_[i]);
+    }
+    static int xreg(const ZydisDecodedOperand &o) {
+        if (o.type != ZYDIS_OPERAND_TYPE_REGISTER || o.reg.value < ZYDIS_REGISTER_XMM0 || o.reg.value > ZYDIS_REGISTER_XMM7)
+            throw Unsupported{"sse operand"};
+        return o.reg.value - ZYDIS_REGISTER_XMM0;
+    }
+    static FixedVectorType *vec(Type *et, unsigned n) { return FixedVectorType::get(et, n); }
+    // A full 128-bit source operand as ty.
+    Value *xsrc(const ZydisDecodedOperand &o, Type *ty) {
+        if (o.type == ZYDIS_OPERAND_TYPE_MEMORY)
+            return b_.CreateBitCast(load(mem_addr(o), 128), ty);
+        return xmm(xreg(o), ty);
+    }
+    // The low `bits` of a source operand as an integer.
+    Value *xlow(const ZydisDecodedOperand &o, unsigned bits) {
+        if (o.type == ZYDIS_OPERAND_TYPE_MEMORY)
+            return load(mem_addr(o), bits);
+        if (o.type == ZYDIS_OPERAND_TYPE_REGISTER && (o.reg.value < ZYDIS_REGISTER_XMM0 || o.reg.value > ZYDIS_REGISTER_XMM7))
+            return read_reg(o.reg.value);
+        return b_.CreateTrunc(xmm(xreg(o), b_.getInt128Ty()), ity(bits));
+    }
+    Value *mxcsr() { return b_.CreateLoad(i32(), ctx_field(offsetof(Ctx, mxcsr))); }
+    // Float to int32 the x86 way: rounded per MXCSR (or truncated), out of range and NaN give 0x80000000.
+    Value *cvt_i32(Value *v, bool truncate);
+
     Function *helper(const char *name, FunctionType *ty, const std::function<void(Function *)> &build) {
         if (Function *f = m_.getFunction(name))
             return f;
@@ -677,8 +722,10 @@ private:
     void f64_to_f80(Value *addr, Value *v);
     Value *fload(const ZydisDecodedOperand &op);
     Value *fround(Value *v); // per the control word's rounding mode
+    Value *fprec(Value *v);  // per the control word's precision; extended is kept as double
     void fcompare(Value *a, Value *b, bool eflags);
     bool lift_x87(const ZydisDecodedInstruction &in, const ZydisDecodedOperand *ops, unsigned nops);
+    bool lift_sse(const ZydisDecodedInstruction &in, const ZydisDecodedOperand *ops, unsigned nops);
 
     // --- instruction groups ------------------------------------------------------------------
     void lift_shift(ZydisMnemonic mn, const ZydisDecodedOperand &dst, const ZydisDecodedOperand &cnt_op);
@@ -714,6 +761,7 @@ private:
     int depth_ = 0;
     Value *top0_ = nullptr, *valid_in_ = nullptr;
     AllocaInst *st_[8] = {}, *stv_[8] = {}, *fc_[4] = {}, *fsw_ = nullptr, *fcw_ = nullptr;
+    AllocaInst *xmm_[8] = {};
 
     const ZydisDecodedInstruction *in_ = nullptr;
     uint32_t addr_ = 0, next_ = 0;
@@ -1028,6 +1076,13 @@ Value *FnLifter::fround(Value *v) {
     return b_.CreateSelect(b_.CreateICmpEQ(rc, b_.getInt16(0)), un(Intrinsic::roundeven), r);
 }
 
+// Direct3D 9 sets single precision, and code like CWeather::Update relies on results matching stored floats.
+Value *FnLifter::fprec(Value *v) {
+    Value *pc = b_.CreateAnd(b_.CreateLoad(b_.getInt16Ty(), fcw_), 0x300);
+    Value *single = b_.CreateFPExt(b_.CreateFPTrunc(v, b_.getFloatTy()), v->getType());
+    return b_.CreateSelect(b_.CreateICmpEQ(pc, b_.getInt16(0)), single, v);
+}
+
 void FnLifter::fcompare(Value *a, Value *bv, bool eflags) {
     Value *uno = b_.CreateFCmpUNO(a, bv);
     Value *lt = b_.CreateOr(b_.CreateFCmpOLT(a, bv), uno);
@@ -1158,10 +1213,10 @@ bool FnLifter::lift_x87(const ZydisDecodedInstruction &in, const ZydisDecodedOpe
             }
         };
         if (memop) {
-            set_st(0, op(st(0), is_int ? int_load(*memop) : fload(*memop)));
+            set_st(0, fprec(op(st(0), is_int ? int_load(*memop) : fload(*memop))));
         } else {
             int dst = nops == 2 ? sti(ops[0]) : 1, src = nops == 2 ? sti(ops[1]) : 0;
-            set_st(dst, op(st(dst), st(src)));
+            set_st(dst, fprec(op(st(dst), st(src))));
         }
         set_fc(1, b_.getFalse());
         if (pop)
@@ -1220,7 +1275,7 @@ bool FnLifter::lift_x87(const ZydisDecodedInstruction &in, const ZydisDecodedOpe
         set_st(0, b_.CreateUnaryIntrinsic(Intrinsic::fabs, st(0)));
         set_fc(1, b_.getFalse());
         return true;
-    case ZYDIS_MNEMONIC_FSQRT: set_st(0, b_.CreateUnaryIntrinsic(Intrinsic::sqrt, st(0))); return true;
+    case ZYDIS_MNEMONIC_FSQRT: set_st(0, fprec(b_.CreateUnaryIntrinsic(Intrinsic::sqrt, st(0)))); return true;
     case ZYDIS_MNEMONIC_FRNDINT: set_st(0, fround(st(0))); return true;
     case ZYDIS_MNEMONIC_FSIN:
     case ZYDIS_MNEMONIC_FCOS:
@@ -1335,6 +1390,489 @@ bool FnLifter::lift_x87(const ZydisDecodedInstruction &in, const ZydisDecodedOpe
     case ZYDIS_MNEMONIC_FINCSTP: depth_ = (depth_ + 1) & 7; set_fc(1, b_.getFalse()); return true;
 
     default: throw Unsupported{ZydisMnemonicGetString(mn)};
+    }
+}
+
+Value *FnLifter::cvt_i32(Value *v, bool truncate) {
+    Type *ty = v->getType();
+    if (!truncate) {
+        // MXCSR.RC: nearest even, down, up, toward zero.
+        Value *rc = b_.CreateAnd(b_.CreateLShr(mxcsr(), 13), 3);
+        Value *r = b_.CreateUnaryIntrinsic(Intrinsic::roundeven, v);
+        r = b_.CreateSelect(b_.CreateICmpEQ(rc, b_.getInt32(1)), b_.CreateUnaryIntrinsic(Intrinsic::floor, v), r);
+        r = b_.CreateSelect(b_.CreateICmpEQ(rc, b_.getInt32(2)), b_.CreateUnaryIntrinsic(Intrinsic::ceil, v), r);
+        v = b_.CreateSelect(b_.CreateICmpEQ(rc, b_.getInt32(3)), b_.CreateUnaryIntrinsic(Intrinsic::trunc, v), r);
+    }
+    Type *it = ty->isVectorTy() ? (Type *)vec(i32(), cast<FixedVectorType>(ty)->getNumElements()) : i32();
+    Value *lo = ty->getScalarType()->isDoubleTy() ? b_.CreateFCmpOGT(v, ConstantFP::get(ty, -2147483649.0))
+                                                  : b_.CreateFCmpOGE(v, ConstantFP::get(ty, -2147483648.0));
+    Value *ok = b_.CreateAnd(lo, b_.CreateFCmpOLT(v, ConstantFP::get(ty, 2147483648.0)));
+    Value *n = b_.CreateIntrinsic(Intrinsic::fptosi_sat, {it, ty}, {v});
+    return b_.CreateSelect(ok, n, ConstantInt::get(it, 0x80000000u));
+}
+
+bool FnLifter::lift_sse(const ZydisDecodedInstruction &in, const ZydisDecodedOperand *ops, unsigned nops) {
+    if (in.meta.isa_ext != ZYDIS_ISA_EXT_SSE && in.meta.isa_ext != ZYDIS_ISA_EXT_SSE2)
+        return false;
+    ZydisMnemonic mn = in.mnemonic;
+    Type *f32 = b_.getFloatTy(), *i64 = ity(64), *i128 = b_.getInt128Ty();
+    FixedVectorType *ps = vec(f32, 4), *pd = vec(f64(), 2), *b16 = vec(ity(8), 16), *w8 = vec(ity(16), 8),
+                    *d4 = vec(i32(), 4), *q2 = vec(i64, 2);
+    const ZydisDecodedOperand &dst = ops[0], &src = ops[1];
+    bool mem_dst = nops > 0 && dst.type == ZYDIS_OPERAND_TYPE_MEMORY;
+    uint32_t imm = nops > 0 && ops[nops - 1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE ? uint32_t(ops[nops - 1].imm.value.u & 0xFF) : 0;
+    using Op = std::function<Value *(Value *, Value *)>;
+    // Arithmetic rounds to nearest; only the int conversions follow MXCSR's rounding control.
+
+    // Scalar forms: the low element of dst becomes f(dst, src); the rest of dst stays.
+    auto scalar = [&](bool dbl, const Op &f) {
+        int d = xreg(dst);
+        Value *dv = xmm(d, dbl ? pd : ps);
+        Value *a = b_.CreateExtractElement(dv, uint64_t(0));
+        Value *b = b_.CreateBitCast(xlow(src, dbl ? 64 : 32), dbl ? f64() : f32);
+        set_xmm(d, b_.CreateInsertElement(dv, f(a, b), uint64_t(0)));
+    };
+    auto packed = [&](Type *vt, const Op &f) {
+        int d = xreg(dst);
+        Value *a = xmm(d, vt);
+        set_xmm(d, f(a, xsrc(src, vt)));
+    };
+    // Replaces `bits` bits of a 128-bit value at `shift`.
+    auto merge = [&](Value *old, Value *part, unsigned bits, unsigned shift) {
+        APInt m = APInt::getBitsSet(128, shift, shift + bits);
+        return b_.CreateOr(b_.CreateAnd(old, ConstantInt::get(ctx(), ~m)), b_.CreateShl(b_.CreateZExt(part, i128), shift));
+    };
+    auto shuffle = [&](Value *a, Value *b, std::vector<int> m) { return b_.CreateShuffleVector(a, b, m); };
+    auto bin = [&](Intrinsic::ID id) { return Op([this, id](Value *a, Value *b) { return b_.CreateBinaryIntrinsic(id, a, b); }); };
+    // Elementwise f on a and b widened to twice their element size, truncated back.
+    auto widened = [&](FixedVectorType *vt, bool sign, const Op &f) {
+        return Op([=](Value *a, Value *b) {
+            auto *wt = vec(ity(vt->getScalarSizeInBits() * 2), vt->getNumElements());
+            a = sign ? b_.CreateSExt(a, wt) : b_.CreateZExt(a, wt);
+            b = sign ? b_.CreateSExt(b, wt) : b_.CreateZExt(b, wt);
+            return b_.CreateTrunc(f(a, b), vt);
+        });
+    };
+    auto elem_type = [&](char c) -> FixedVectorType * { return c == 'b' ? b16 : c == 'w' ? w8 : c == 'd' ? d4 : q2; };
+    auto fcmp = [&](Value *a, Value *b) {
+        static const CmpInst::Predicate pred[8] = {CmpInst::FCMP_OEQ, CmpInst::FCMP_OLT, CmpInst::FCMP_OLE,
+                                                   CmpInst::FCMP_UNO, CmpInst::FCMP_UNE, CmpInst::FCMP_UGE,
+                                                   CmpInst::FCMP_UGT, CmpInst::FCMP_ORD};
+        Value *c = b_.CreateFCmp(pred[imm & 7], a, b);
+        Type *it = a->getType()->isVectorTy() ? (a->getType()->getScalarType()->isDoubleTy() ? (Type *)q2 : d4)
+                                              : ity(a->getType()->getPrimitiveSizeInBits());
+        return b_.CreateBitCast(b_.CreateSExt(c, it), a->getType());
+    };
+
+    struct FArith {
+        ZydisMnemonic ss, sd, ps, pd;
+        int k;
+    };
+    static const FArith farith[] = {
+        {ZYDIS_MNEMONIC_ADDSS, ZYDIS_MNEMONIC_ADDSD, ZYDIS_MNEMONIC_ADDPS, ZYDIS_MNEMONIC_ADDPD, 0},
+        {ZYDIS_MNEMONIC_SUBSS, ZYDIS_MNEMONIC_SUBSD, ZYDIS_MNEMONIC_SUBPS, ZYDIS_MNEMONIC_SUBPD, 1},
+        {ZYDIS_MNEMONIC_MULSS, ZYDIS_MNEMONIC_MULSD, ZYDIS_MNEMONIC_MULPS, ZYDIS_MNEMONIC_MULPD, 2},
+        {ZYDIS_MNEMONIC_DIVSS, ZYDIS_MNEMONIC_DIVSD, ZYDIS_MNEMONIC_DIVPS, ZYDIS_MNEMONIC_DIVPD, 3},
+        {ZYDIS_MNEMONIC_MINSS, ZYDIS_MNEMONIC_MINSD, ZYDIS_MNEMONIC_MINPS, ZYDIS_MNEMONIC_MINPD, 4},
+        {ZYDIS_MNEMONIC_MAXSS, ZYDIS_MNEMONIC_MAXSD, ZYDIS_MNEMONIC_MAXPS, ZYDIS_MNEMONIC_MAXPD, 5},
+        {ZYDIS_MNEMONIC_SQRTSS, ZYDIS_MNEMONIC_SQRTSD, ZYDIS_MNEMONIC_SQRTPS, ZYDIS_MNEMONIC_SQRTPD, 6},
+        // Exact where x86 approximates to 12 bits.
+        {ZYDIS_MNEMONIC_RCPSS, ZYDIS_MNEMONIC_INVALID, ZYDIS_MNEMONIC_RCPPS, ZYDIS_MNEMONIC_INVALID, 7},
+        {ZYDIS_MNEMONIC_RSQRTSS, ZYDIS_MNEMONIC_INVALID, ZYDIS_MNEMONIC_RSQRTPS, ZYDIS_MNEMONIC_INVALID, 8},
+        {ZYDIS_MNEMONIC_CMPSS, ZYDIS_MNEMONIC_CMPSD, ZYDIS_MNEMONIC_CMPPS, ZYDIS_MNEMONIC_CMPPD, 9},
+    };
+    for (const FArith &fa : farith) {
+        if (mn != fa.ss && mn != fa.sd && mn != fa.ps && mn != fa.pd)
+            continue;
+        // Predicates past 7 are AVX only.
+        if (fa.k == 9 && imm > 7)
+            throw Unsupported{"cmp predicate"};
+        Op f = [&, k = fa.k](Value *a, Value *b) -> Value * {
+            switch (k) {
+            case 0: return b_.CreateFAdd(a, b);
+            case 1: return b_.CreateFSub(a, b);
+            case 2: return b_.CreateFMul(a, b);
+            case 3: return b_.CreateFDiv(a, b);
+            // x86 min/max return the source when either is NaN or both are zero.
+            case 4: return b_.CreateSelect(b_.CreateFCmpOLT(a, b), a, b);
+            case 5: return b_.CreateSelect(b_.CreateFCmpOGT(a, b), a, b);
+            case 6: return b_.CreateUnaryIntrinsic(Intrinsic::sqrt, b);
+            case 7: return b_.CreateFDiv(ConstantFP::get(b->getType(), 1.0), b);
+            case 8: return b_.CreateFDiv(ConstantFP::get(b->getType(), 1.0), b_.CreateUnaryIntrinsic(Intrinsic::sqrt, b));
+            default: return fcmp(a, b);
+            }
+        };
+        if (mn == fa.ss || mn == fa.sd)
+            scalar(mn == fa.sd, f);
+        else
+            packed(mn == fa.pd ? pd : ps, f);
+        return true;
+    }
+
+    switch (mn) {
+    // --- logic ---
+    case ZYDIS_MNEMONIC_ANDPS:
+    case ZYDIS_MNEMONIC_ANDPD:
+    case ZYDIS_MNEMONIC_PAND: packed(i128, [&](Value *a, Value *b) { return b_.CreateAnd(a, b); }); return true;
+    case ZYDIS_MNEMONIC_ANDNPS:
+    case ZYDIS_MNEMONIC_ANDNPD:
+    case ZYDIS_MNEMONIC_PANDN: packed(i128, [&](Value *a, Value *b) { return b_.CreateAnd(b_.CreateNot(a), b); }); return true;
+    case ZYDIS_MNEMONIC_ORPS:
+    case ZYDIS_MNEMONIC_ORPD:
+    case ZYDIS_MNEMONIC_POR: packed(i128, [&](Value *a, Value *b) { return b_.CreateOr(a, b); }); return true;
+    case ZYDIS_MNEMONIC_XORPS:
+    case ZYDIS_MNEMONIC_XORPD:
+    case ZYDIS_MNEMONIC_PXOR:
+        if (src.type == ZYDIS_OPERAND_TYPE_REGISTER && src.reg.value == dst.reg.value) {
+            set_xmm(xreg(dst), ConstantInt::get(i128, 0));
+            return true;
+        }
+        packed(i128, [&](Value *a, Value *b) { return b_.CreateXor(a, b); });
+        return true;
+
+    case ZYDIS_MNEMONIC_COMISS:
+    case ZYDIS_MNEMONIC_UCOMISS:
+    case ZYDIS_MNEMONIC_COMISD:
+    case ZYDIS_MNEMONIC_UCOMISD: {
+        bool dbl = mn == ZYDIS_MNEMONIC_COMISD || mn == ZYDIS_MNEMONIC_UCOMISD;
+        Type *et = dbl ? f64() : f32;
+        Value *a = b_.CreateBitCast(xlow(dst, dbl ? 64 : 32), et), *b = b_.CreateBitCast(xlow(src, dbl ? 64 : 32), et);
+        set_flag(ZF, b_.CreateFCmpUEQ(a, b));
+        set_flag(PF, b_.CreateFCmpUNO(a, b));
+        set_flag(CF, b_.CreateFCmpULT(a, b));
+        set_flag(OF, false);
+        set_flag(SF, false);
+        set_flag(AF, false);
+        return true;
+    }
+
+    // --- moves ---
+    case ZYDIS_MNEMONIC_MOVSS:
+    case ZYDIS_MNEMONIC_MOVSD: {
+        unsigned bits = mn == ZYDIS_MNEMONIC_MOVSS ? 32 : 64;
+        if (mem_dst) {
+            store(mem_addr(dst), xlow(src, bits));
+        } else if (src.type == ZYDIS_OPERAND_TYPE_MEMORY) {
+            set_xmm(xreg(dst), b_.CreateZExt(xlow(src, bits), i128));
+        } else {
+            int d = xreg(dst);
+            set_xmm(d, merge(xmm(d, i128), xlow(src, bits), bits, 0));
+        }
+        return true;
+    }
+    case ZYDIS_MNEMONIC_MOVAPS:
+    case ZYDIS_MNEMONIC_MOVUPS:
+    case ZYDIS_MNEMONIC_MOVAPD:
+    case ZYDIS_MNEMONIC_MOVUPD:
+    case ZYDIS_MNEMONIC_MOVDQA:
+    case ZYDIS_MNEMONIC_MOVDQU:
+    case ZYDIS_MNEMONIC_MOVNTPS:
+    case ZYDIS_MNEMONIC_MOVNTPD:
+    case ZYDIS_MNEMONIC_MOVNTDQ:
+        if (mem_dst)
+            store(mem_addr(dst), xsrc(src, i128));
+        else
+            set_xmm(xreg(dst), xsrc(src, i128));
+        return true;
+    case ZYDIS_MNEMONIC_MOVNTI: write(dst, read(src)); return true;
+    case ZYDIS_MNEMONIC_MOVD:
+    case ZYDIS_MNEMONIC_MOVQ: {
+        unsigned bits = mn == ZYDIS_MNEMONIC_MOVD ? 32 : 64;
+        if (dst.type == ZYDIS_OPERAND_TYPE_REGISTER && dst.reg.value >= ZYDIS_REGISTER_XMM0 && dst.reg.value <= ZYDIS_REGISTER_XMM7)
+            set_xmm(xreg(dst), b_.CreateZExt(xlow(src, bits), i128));
+        else
+            write(dst, xlow(src, bits));
+        return true;
+    }
+    case ZYDIS_MNEMONIC_MOVLPS:
+    case ZYDIS_MNEMONIC_MOVLPD:
+    case ZYDIS_MNEMONIC_MOVHPS:
+    case ZYDIS_MNEMONIC_MOVHPD: {
+        unsigned shift = mn == ZYDIS_MNEMONIC_MOVHPS || mn == ZYDIS_MNEMONIC_MOVHPD ? 64 : 0;
+        if (mem_dst) {
+            store(mem_addr(dst), b_.CreateTrunc(b_.CreateLShr(xmm(xreg(src), i128), shift), i64));
+        } else {
+            int d = xreg(dst);
+            set_xmm(d, merge(xmm(d, i128), xlow(src, 64), 64, shift));
+        }
+        return true;
+    }
+    case ZYDIS_MNEMONIC_MOVHLPS:
+    case ZYDIS_MNEMONIC_MOVLHPS: {
+        int d = xreg(dst);
+        Value *s = xmm(xreg(src), i128);
+        if (mn == ZYDIS_MNEMONIC_MOVHLPS)
+            set_xmm(d, merge(xmm(d, i128), b_.CreateTrunc(b_.CreateLShr(s, 64), i64), 64, 0));
+        else
+            set_xmm(d, merge(xmm(d, i128), b_.CreateTrunc(s, i64), 64, 64));
+        return true;
+    }
+    case ZYDIS_MNEMONIC_MOVMSKPS:
+    case ZYDIS_MNEMONIC_MOVMSKPD:
+    case ZYDIS_MNEMONIC_PMOVMSKB: {
+        FixedVectorType *vt = mn == ZYDIS_MNEMONIC_MOVMSKPS ? d4 : mn == ZYDIS_MNEMONIC_MOVMSKPD ? q2 : b16;
+        Value *sign = b_.CreateICmpSLT(xmm(xreg(src), vt), ConstantInt::get(vt, 0));
+        write(dst, b_.CreateZExt(b_.CreateBitCast(sign, ity(vt->getNumElements())), i32()));
+        return true;
+    }
+
+    // --- conversions ---
+    case ZYDIS_MNEMONIC_CVTSI2SS:
+    case ZYDIS_MNEMONIC_CVTSI2SD: {
+        bool dbl = mn == ZYDIS_MNEMONIC_CVTSI2SD;
+        int d = xreg(dst);
+        Value *v = b_.CreateSIToFP(read(src, 32), dbl ? f64() : f32);
+        set_xmm(d, b_.CreateInsertElement(xmm(d, dbl ? pd : ps), v, uint64_t(0)));
+        return true;
+    }
+    case ZYDIS_MNEMONIC_CVTSS2SD: {
+        int d = xreg(dst);
+        Value *v = b_.CreateFPExt(b_.CreateBitCast(xlow(src, 32), f32), f64());
+        set_xmm(d, b_.CreateInsertElement(xmm(d, pd), v, uint64_t(0)));
+        return true;
+    }
+    case ZYDIS_MNEMONIC_CVTSD2SS: {
+        int d = xreg(dst);
+        Value *v = b_.CreateFPTrunc(b_.CreateBitCast(xlow(src, 64), f64()), f32);
+        set_xmm(d, b_.CreateInsertElement(xmm(d, ps), v, uint64_t(0)));
+        return true;
+    }
+    case ZYDIS_MNEMONIC_CVTSS2SI:
+    case ZYDIS_MNEMONIC_CVTTSS2SI:
+        write(dst, cvt_i32(b_.CreateBitCast(xlow(src, 32), f32), mn == ZYDIS_MNEMONIC_CVTTSS2SI));
+        return true;
+    case ZYDIS_MNEMONIC_CVTSD2SI:
+    case ZYDIS_MNEMONIC_CVTTSD2SI:
+        write(dst, cvt_i32(b_.CreateBitCast(xlow(src, 64), f64()), mn == ZYDIS_MNEMONIC_CVTTSD2SI));
+        return true;
+    case ZYDIS_MNEMONIC_CVTDQ2PS: set_xmm(xreg(dst), b_.CreateSIToFP(xsrc(src, d4), ps)); return true;
+    case ZYDIS_MNEMONIC_CVTPS2DQ:
+    case ZYDIS_MNEMONIC_CVTTPS2DQ: set_xmm(xreg(dst), cvt_i32(xsrc(src, ps), mn == ZYDIS_MNEMONIC_CVTTPS2DQ)); return true;
+    case ZYDIS_MNEMONIC_CVTDQ2PD:
+        set_xmm(xreg(dst), b_.CreateSIToFP(b_.CreateBitCast(xlow(src, 64), vec(i32(), 2)), pd));
+        return true;
+    case ZYDIS_MNEMONIC_CVTPD2DQ:
+    case ZYDIS_MNEMONIC_CVTTPD2DQ: {
+        Value *v = cvt_i32(xsrc(src, pd), mn == ZYDIS_MNEMONIC_CVTTPD2DQ);
+        set_xmm(xreg(dst), shuffle(v, ConstantInt::get(v->getType(), 0), {0, 1, 2, 3}));
+        return true;
+    }
+    case ZYDIS_MNEMONIC_CVTPS2PD:
+        set_xmm(xreg(dst), b_.CreateFPExt(b_.CreateBitCast(xlow(src, 64), vec(f32, 2)), pd));
+        return true;
+    case ZYDIS_MNEMONIC_CVTPD2PS: {
+        Value *v = b_.CreateFPTrunc(xsrc(src, pd), vec(f32, 2));
+        set_xmm(xreg(dst), shuffle(v, ConstantFP::get(v->getType(), 0.0), {0, 1, 2, 3}));
+        return true;
+    }
+
+    // --- shuffles ---
+    case ZYDIS_MNEMONIC_SHUFPS:
+        packed(ps, [&](Value *a, Value *b) {
+            return shuffle(a, b, {int(imm & 3), int(imm >> 2 & 3), 4 + int(imm >> 4 & 3), 4 + int(imm >> 6 & 3)});
+        });
+        return true;
+    case ZYDIS_MNEMONIC_SHUFPD:
+        packed(pd, [&](Value *a, Value *b) { return shuffle(a, b, {int(imm & 1), 2 + int(imm >> 1 & 1)}); });
+        return true;
+    case ZYDIS_MNEMONIC_UNPCKLPS:
+    case ZYDIS_MNEMONIC_UNPCKHPS:
+    case ZYDIS_MNEMONIC_UNPCKLPD:
+    case ZYDIS_MNEMONIC_UNPCKHPD:
+    case ZYDIS_MNEMONIC_PUNPCKLBW:
+    case ZYDIS_MNEMONIC_PUNPCKHBW:
+    case ZYDIS_MNEMONIC_PUNPCKLWD:
+    case ZYDIS_MNEMONIC_PUNPCKHWD:
+    case ZYDIS_MNEMONIC_PUNPCKLDQ:
+    case ZYDIS_MNEMONIC_PUNPCKHDQ:
+    case ZYDIS_MNEMONIC_PUNPCKLQDQ:
+    case ZYDIS_MNEMONIC_PUNPCKHQDQ: {
+        std::string name = ZydisMnemonicGetString(mn);
+        bool high = name.find('h') != std::string::npos;
+        FixedVectorType *vt = name == "unpcklps" || name == "unpckhps" ? d4
+                            : name.compare(0, 5, "unpck") == 0     ? q2
+                            : name.size() > 10                      ? q2
+                                                                    : elem_type(name[7]);
+        int n = vt->getNumElements(), base = high ? n / 2 : 0;
+        std::vector<int> m;
+        for (int i = 0; i < n / 2; i++) {
+            m.push_back(base + i);
+            m.push_back(n + base + i);
+        }
+        packed(vt, [&](Value *a, Value *b) { return shuffle(a, b, m); });
+        return true;
+    }
+    case ZYDIS_MNEMONIC_PSHUFD:
+    case ZYDIS_MNEMONIC_PSHUFLW:
+    case ZYDIS_MNEMONIC_PSHUFHW: {
+        FixedVectorType *vt = mn == ZYDIS_MNEMONIC_PSHUFD ? d4 : w8;
+        std::vector<int> m;
+        for (int i = 0; i < int(vt->getNumElements()); i++)
+            m.push_back(i);
+        int base = mn == ZYDIS_MNEMONIC_PSHUFHW ? 4 : 0;
+        for (int i = 0; i < 4; i++)
+            m[base + i] = base + int(imm >> (2 * i) & 3);
+        Value *s = xsrc(src, vt);
+        set_xmm(xreg(dst), shuffle(s, s, m));
+        return true;
+    }
+    case ZYDIS_MNEMONIC_PACKSSWB:
+    case ZYDIS_MNEMONIC_PACKUSWB:
+    case ZYDIS_MNEMONIC_PACKSSDW: {
+        FixedVectorType *vt = mn == ZYDIS_MNEMONIC_PACKSSDW ? d4 : w8;
+        unsigned n = vt->getNumElements(), out = vt->getScalarSizeInBits() / 2;
+        int64_t lo = mn == ZYDIS_MNEMONIC_PACKUSWB ? 0 : -(int64_t(1) << (out - 1));
+        int64_t hi = mn == ZYDIS_MNEMONIC_PACKUSWB ? (int64_t(1) << out) - 1 : (int64_t(1) << (out - 1)) - 1;
+        packed(vt, [&](Value *a, Value *b) {
+            std::vector<int> m;
+            for (unsigned i = 0; i < 2 * n; i++)
+                m.push_back(int(i));
+            Value *v = shuffle(a, b, m);
+            v = b_.CreateBinaryIntrinsic(Intrinsic::smax, v, ConstantInt::get(v->getType(), uint64_t(lo)));
+            v = b_.CreateBinaryIntrinsic(Intrinsic::smin, v, ConstantInt::get(v->getType(), uint64_t(hi)));
+            return b_.CreateTrunc(v, vec(ity(out), 2 * n));
+        });
+        return true;
+    }
+    case ZYDIS_MNEMONIC_PSLLDQ:
+    case ZYDIS_MNEMONIC_PSRLDQ: {
+        int d = xreg(dst);
+        Value *v = xmm(d, i128);
+        if (imm > 15)
+            v = ConstantInt::get(i128, 0);
+        else
+            v = mn == ZYDIS_MNEMONIC_PSLLDQ ? b_.CreateShl(v, imm * 8) : b_.CreateLShr(v, imm * 8);
+        set_xmm(d, v);
+        return true;
+    }
+    case ZYDIS_MNEMONIC_PEXTRW:
+        write(dst, b_.CreateZExt(b_.CreateExtractElement(xmm(xreg(src), w8), uint64_t(imm & 7)), i32()));
+        return true;
+    case ZYDIS_MNEMONIC_PINSRW: {
+        int d = xreg(dst);
+        Value *v = b_.CreateZExtOrTrunc(read(src), ity(16));
+        set_xmm(d, b_.CreateInsertElement(xmm(d, w8), v, uint64_t(imm & 7)));
+        return true;
+    }
+
+    // --- packed integer ---
+    case ZYDIS_MNEMONIC_PADDB:
+    case ZYDIS_MNEMONIC_PADDW:
+    case ZYDIS_MNEMONIC_PADDD:
+    case ZYDIS_MNEMONIC_PADDQ:
+        packed(elem_type(ZydisMnemonicGetString(mn)[4]), [&](Value *a, Value *b) { return b_.CreateAdd(a, b); });
+        return true;
+    case ZYDIS_MNEMONIC_PSUBB:
+    case ZYDIS_MNEMONIC_PSUBW:
+    case ZYDIS_MNEMONIC_PSUBD:
+    case ZYDIS_MNEMONIC_PSUBQ:
+        packed(elem_type(ZydisMnemonicGetString(mn)[4]), [&](Value *a, Value *b) { return b_.CreateSub(a, b); });
+        return true;
+    case ZYDIS_MNEMONIC_PADDSB: packed(b16, bin(Intrinsic::sadd_sat)); return true;
+    case ZYDIS_MNEMONIC_PADDSW: packed(w8, bin(Intrinsic::sadd_sat)); return true;
+    case ZYDIS_MNEMONIC_PADDUSB: packed(b16, bin(Intrinsic::uadd_sat)); return true;
+    case ZYDIS_MNEMONIC_PADDUSW: packed(w8, bin(Intrinsic::uadd_sat)); return true;
+    case ZYDIS_MNEMONIC_PSUBSB: packed(b16, bin(Intrinsic::ssub_sat)); return true;
+    case ZYDIS_MNEMONIC_PSUBSW: packed(w8, bin(Intrinsic::ssub_sat)); return true;
+    case ZYDIS_MNEMONIC_PSUBUSB: packed(b16, bin(Intrinsic::usub_sat)); return true;
+    case ZYDIS_MNEMONIC_PSUBUSW: packed(w8, bin(Intrinsic::usub_sat)); return true;
+    case ZYDIS_MNEMONIC_PMINUB: packed(b16, bin(Intrinsic::umin)); return true;
+    case ZYDIS_MNEMONIC_PMAXUB: packed(b16, bin(Intrinsic::umax)); return true;
+    case ZYDIS_MNEMONIC_PMINSW: packed(w8, bin(Intrinsic::smin)); return true;
+    case ZYDIS_MNEMONIC_PMAXSW: packed(w8, bin(Intrinsic::smax)); return true;
+    case ZYDIS_MNEMONIC_PMULLW: packed(w8, [&](Value *a, Value *b) { return b_.CreateMul(a, b); }); return true;
+    case ZYDIS_MNEMONIC_PMULHW:
+    case ZYDIS_MNEMONIC_PMULHUW:
+        packed(w8, widened(w8, mn == ZYDIS_MNEMONIC_PMULHW,
+                           [&](Value *a, Value *b) { return b_.CreateLShr(b_.CreateMul(a, b), 16); }));
+        return true;
+    case ZYDIS_MNEMONIC_PAVGB:
+    case ZYDIS_MNEMONIC_PAVGW: {
+        FixedVectorType *vt = mn == ZYDIS_MNEMONIC_PAVGB ? b16 : w8;
+        packed(vt, widened(vt, false, [&](Value *a, Value *b) {
+                   Value *s = b_.CreateAdd(b_.CreateAdd(a, b), ConstantInt::get(a->getType(), 1));
+                   return b_.CreateLShr(s, 1);
+               }));
+        return true;
+    }
+    case ZYDIS_MNEMONIC_PMULUDQ:
+        packed(q2, [&](Value *a, Value *b) {
+            Value *m = ConstantInt::get(q2, 0xFFFFFFFFull);
+            return b_.CreateMul(b_.CreateAnd(a, m), b_.CreateAnd(b, m));
+        });
+        return true;
+    case ZYDIS_MNEMONIC_PMADDWD:
+        packed(w8, [&](Value *a, Value *b) {
+            auto *wt = vec(i32(), 8);
+            Value *p = b_.CreateMul(b_.CreateSExt(a, wt), b_.CreateSExt(b, wt));
+            Value *s = b_.CreateAdd(shuffle(p, p, {0, 2, 4, 6}), shuffle(p, p, {1, 3, 5, 7}));
+            return b_.CreateBitCast(s, w8);
+        });
+        return true;
+    case ZYDIS_MNEMONIC_PSADBW:
+        packed(b16, [&](Value *a, Value *b) {
+            Value *diff = b_.CreateSub(b_.CreateBinaryIntrinsic(Intrinsic::umax, a, b),
+                                       b_.CreateBinaryIntrinsic(Intrinsic::umin, a, b));
+            Value *w = b_.CreateZExt(diff, vec(ity(16), 16));
+            Value *lo = b_.CreateZExt(b_.CreateAddReduce(shuffle(w, w, {0, 1, 2, 3, 4, 5, 6, 7})), i64);
+            Value *hi = b_.CreateZExt(b_.CreateAddReduce(shuffle(w, w, {8, 9, 10, 11, 12, 13, 14, 15})), i64);
+            Value *r = b_.CreateInsertElement(ConstantInt::get(q2, 0), lo, uint64_t(0));
+            return b_.CreateBitCast(b_.CreateInsertElement(r, hi, uint64_t(1)), b16);
+        });
+        return true;
+    case ZYDIS_MNEMONIC_PCMPEQB:
+    case ZYDIS_MNEMONIC_PCMPEQW:
+    case ZYDIS_MNEMONIC_PCMPEQD:
+    case ZYDIS_MNEMONIC_PCMPGTB:
+    case ZYDIS_MNEMONIC_PCMPGTW:
+    case ZYDIS_MNEMONIC_PCMPGTD: {
+        std::string name = ZydisMnemonicGetString(mn);
+        FixedVectorType *vt = elem_type(name[6]);
+        bool eq = name[4] == 'e';
+        packed(vt, [&](Value *a, Value *b) {
+            return b_.CreateSExt(eq ? b_.CreateICmpEQ(a, b) : b_.CreateICmpSGT(a, b), vt);
+        });
+        return true;
+    }
+    case ZYDIS_MNEMONIC_PSLLW:
+    case ZYDIS_MNEMONIC_PSLLD:
+    case ZYDIS_MNEMONIC_PSLLQ:
+    case ZYDIS_MNEMONIC_PSRLW:
+    case ZYDIS_MNEMONIC_PSRLD:
+    case ZYDIS_MNEMONIC_PSRLQ:
+    case ZYDIS_MNEMONIC_PSRAW:
+    case ZYDIS_MNEMONIC_PSRAD: {
+        std::string name = ZydisMnemonicGetString(mn);
+        FixedVectorType *vt = elem_type(name[4]);
+        unsigned w = vt->getScalarSizeInBits();
+        int d = xreg(dst);
+        Value *cnt = src.type == ZYDIS_OPERAND_TYPE_IMMEDIATE ? (Value *)b_.getInt64(imm) : xlow(src, 64);
+        Value *v = xmm(d, vt);
+        // Counts past the element width clear the element, or fill it with the sign for psra.
+        Value *amt = b_.CreateBinaryIntrinsic(Intrinsic::umin, cnt, b_.getInt64(w - 1));
+        Value *splat = b_.CreateVectorSplat(vt->getNumElements(), b_.CreateTrunc(amt, vt->getScalarType()));
+        Value *r;
+        if (name[3] == 'a') {
+            r = b_.CreateAShr(v, splat);
+        } else {
+            r = name[2] == 'l' ? b_.CreateShl(v, splat) : b_.CreateLShr(v, splat);
+            r = b_.CreateSelect(b_.CreateICmpUGE(cnt, b_.getInt64(w)), ConstantInt::get(vt, 0), r);
+        }
+        set_xmm(d, r);
+        return true;
+    }
+
+    // --- state and hints ---
+    case ZYDIS_MNEMONIC_LDMXCSR: b_.CreateStore(read(dst, 32), ctx_field(offsetof(Ctx, mxcsr))); return true;
+    case ZYDIS_MNEMONIC_STMXCSR: store(mem_addr(dst), mxcsr()); return true;
+    case ZYDIS_MNEMONIC_LFENCE:
+    case ZYDIS_MNEMONIC_MFENCE:
+    case ZYDIS_MNEMONIC_SFENCE: b_.CreateFence(AtomicOrdering::SequentiallyConsistent); return true;
+    case ZYDIS_MNEMONIC_PREFETCHNTA:
+    case ZYDIS_MNEMONIC_PREFETCHT0:
+    case ZYDIS_MNEMONIC_PREFETCHT1:
+    case ZYDIS_MNEMONIC_PREFETCHT2: return mem_dst;
+    default: return false;
     }
 }
 
@@ -1779,6 +2317,8 @@ bool FnLifter::lift(const ZydisDecodedInstruction &in, const ZydisDecodedOperand
             return true;
         break;
     }
+    if (lift_sse(in, ops, nops))
+        return true;
     throw Unsupported{ZydisMnemonicGetString(mn)};
 }
 

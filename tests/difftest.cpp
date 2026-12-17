@@ -181,6 +181,9 @@ bool run_unicorn(const Case &c, Ctx &st, UcRun &run, Outcome &out) {
     uc_reg_write(uc, UC_X86_REG_FPCW, &cw);
     uc_reg_write(uc, UC_X86_REG_FPSW, &sw);
     uc_reg_write(uc, UC_X86_REG_FPTAG, &tag);
+    for (int i = 0; i < 8; i++)
+        uc_reg_write(uc, UC_X86_REG_XMM0 + i, st.xmm[i]);
+    uc_reg_write(uc, UC_X86_REG_MXCSR, &st.mxcsr);
 
     uc_err err = uc_emu_start(uc, kCode, 0xFFFFFFFF, 0, 0);
     bool ok = !run.overflow;
@@ -202,6 +205,9 @@ bool run_unicorn(const Case &c, Ctx &st, UcRun &run, Outcome &out) {
     uc_reg_read(uc, UC_X86_REG_FPSW, &sw);
     uc_reg_read(uc, UC_X86_REG_FPCW, &cw);
     uc_reg_read(uc, UC_X86_REG_FPTAG, &tag);
+    for (int i = 0; i < 8; i++)
+        uc_reg_read(uc, UC_X86_REG_XMM0 + i, out.ctx.xmm[i]);
+    uc_reg_read(uc, UC_X86_REG_MXCSR, &out.ctx.mxcsr);
     out.sw_raw = sw;
     out.ctx.fpu_top = (sw >> 11) & 7;
     out.ctx.fpu_sw = sw & ~0x3800;
@@ -314,6 +320,55 @@ bool fp_equal(double a, double b, double rel, bool zero_sign) {
     if (rel == 0)
         return std::memcmp(&a, &b, 8) == 0 || (!zero_sign && a == 0 && b == 0);
     return a == b || std::fabs(a - b) <= rel * std::max(std::fabs(a), std::fabs(b)) + 1e-290;
+}
+
+bool is_sse(const Case &c) {
+    return c.in.meta.isa_ext == ZYDIS_ISA_EXT_SSE || c.in.meta.isa_ext == ZYDIS_ISA_EXT_SSE2;
+}
+
+// Lanes may differ only in which NaN they hold: the default NaN's sign differs between x86 and arm64.
+bool lanes_equal(const uint8_t *a, const uint8_t *b, bool f64, double rel) {
+    for (int i = 0; i < 16; i += f64 ? 8 : 4) {
+        double x, y;
+        if (f64) {
+            std::memcpy(&x, a + i, 8);
+            std::memcpy(&y, b + i, 8);
+        } else {
+            float fx, fy;
+            std::memcpy(&fx, a + i, 4);
+            std::memcpy(&fy, b + i, 4);
+            x = fx, y = fy;
+        }
+        if (std::memcmp(a + i, b + i, f64 ? 8 : 4) != 0 && !(std::isnan(x) && std::isnan(y)) &&
+            !(rel > 0 && fp_equal(x, y, rel, true)))
+            return false;
+    }
+    return true;
+}
+
+// Returns true when the states differ in XMM registers or MXCSR (exception flags aren't modeled).
+bool sse_differs(const Case &c, const Outcome &want, const Ctx &got) {
+    ZydisMnemonic mn = c.in.mnemonic;
+    // rcp/rsqrt approximate to 12 bits on x86; the lifter computes them exactly.
+    bool approx = mn == ZYDIS_MNEMONIC_RCPSS || mn == ZYDIS_MNEMONIC_RCPPS || mn == ZYDIS_MNEMONIC_RSQRTSS ||
+                  mn == ZYDIS_MNEMONIC_RSQRTPS;
+    if ((got.mxcsr & ~0x3Fu) != (want.ctx.mxcsr & ~0x3Fu))
+        return true;
+    for (int i = 0; i < 8; i++)
+        if (!lanes_equal(got.xmm[i], want.ctx.xmm[i], false, approx ? 1.0 / 2048 : 0) &&
+            !lanes_equal(got.xmm[i], want.ctx.xmm[i], true, 0))
+            return true;
+    return false;
+}
+
+void print_xmm(const char *tag, const Ctx &c) {
+    std::printf("      %s mxcsr=%04x", tag, c.mxcsr);
+    for (int i = 0; i < 8; i++) {
+        std::printf(" x%d=", i);
+        for (int j = 15; j >= 0; j--)
+            std::printf("%02x", c.xmm[i][j]);
+    }
+    std::printf("\n");
 }
 
 // Returns true when the states differ in modeled x87 state.
@@ -443,6 +498,10 @@ int main(int argc, char **argv) {
             continue;
         if (c.in.mnemonic == ZYDIS_MNEMONIC_NEG && (c.in.attributes & ZYDIS_ATTRIB_HAS_LOCK))
             continue;
+        // A branch to itself loops forever in translated code; Unicorn only stops it by counting.
+        if (c.in.meta.branch_type != ZYDIS_BRANCH_TYPE_NONE && c.ops[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+            c.ops[0].imm.is_relative && int64_t(c.ops[0].imm.value.s) == -int64_t(c.in.length))
+            continue;
         // These report the runtime's chosen values, not Unicorn's.
         if (c.in.mnemonic == ZYDIS_MNEMONIC_CPUID || c.in.mnemonic == ZYDIS_MNEMONIC_RDTSC)
             continue;
@@ -495,6 +554,26 @@ int main(int argc, char **argv) {
                 st.fpu_valid |= uint8_t(1 << ((st.fpu_top + i) & 7));
             st.fpu_sw = uint16_t(rng.u32() & (FSW_C0 | FSW_C1 | FSW_C2 | FSW_C3));
             st.fpu_cw = uint16_t(0x027F | (rng.below(4) == 0 ? rng.below(4) << 10 : 0));
+            for (int i = 0; i < 8; i++) {
+                for (int j = 0; j < 16; j += 8) {
+                    uint64_t v = rng.next();
+                    switch (rng.below(3)) {
+                    case 0: {
+                        double d = interesting_fp(rng);
+                        std::memcpy(&v, &d, 8);
+                        break;
+                    }
+                    case 1: {
+                        float f[2] = {float(interesting_fp(rng)), float(interesting_fp(rng))};
+                        std::memcpy(&v, f, 8);
+                        break;
+                    }
+                    default: break;
+                    }
+                    std::memcpy(st.xmm[i] + j, &v, 8);
+                }
+            }
+            st.mxcsr = 0x1F80 | (rng.below(4) == 0 ? rng.below(4) << 13 : 0);
 
             UcRun run;
             run.seed = rng.next();
@@ -539,12 +618,21 @@ int main(int argc, char **argv) {
                     continue;
                 }
             }
+            // SSE arithmetic is modeled for round to nearest only.
+            if (is_sse(c) && (st.mxcsr & 0x6000)) {
+                ZydisMnemonic mn = c.in.mnemonic;
+                if (mn != ZYDIS_MNEMONIC_CVTSS2SI && mn != ZYDIS_MNEMONIC_CVTSD2SI && mn != ZYDIS_MNEMONIC_CVTPS2DQ &&
+                    mn != ZYDIS_MNEMONIC_CVTPD2DQ) {
+                    skipped++;
+                    continue;
+                }
+            }
             Ctx got = st;
             g_raised = -1;
             c.fn(&got, g_mem);
 
             uint32_t fmask = F_MODELED & ~undefined_flags(c, st);
-            bool bad = (is_x87(c) && x87_differs(c, want, got)) ||
+            bool bad = (is_x87(c) && x87_differs(c, want, got)) || (is_sse(c) && sse_differs(c, want, got)) ||
                        std::memcmp(got.gpr, want.ctx.gpr, sizeof(got.gpr)) != 0 ||
                        (got.eflags & fmask) != (want.ctx.eflags & fmask) || g_raised != want.vector ||
                        (want.vector < 0 && got.eip != want.ctx.eip);
@@ -568,6 +656,11 @@ int main(int argc, char **argv) {
                 print_state("in  ", st, -1, is_x87(c));
                 print_state("want", want.ctx, want.vector, is_x87(c));
                 print_state("got ", got, g_raised, is_x87(c));
+                if (is_sse(c)) {
+                    print_xmm("in  ", st);
+                    print_xmm("want", want.ctx);
+                    print_xmm("got ", got);
+                }
                 if (bad_page) {
                     const uint8_t *w = run.pages[bad_page].data() + kPage, *g = g_mem + bad_page;
                     uint32_t off = 0;

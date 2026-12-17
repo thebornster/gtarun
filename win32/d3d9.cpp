@@ -532,6 +532,55 @@ void screenshot(IDirect3DDevice9 *d) {
     bb->Release();
 }
 
+// GTARUN_WATCH=<file>:<addr>:<len>[,<addr>:<len>...] (hex) appends those guest bytes to the file each frame.
+// An address can follow pointers: B7CD98@58C@494 reads the pointer at B7CD98, adds 58C, reads that pointer
+// and adds 494. A null pointer prints "-".
+void watch_memory() {
+    static FILE *out = nullptr;
+    static std::vector<std::pair<std::vector<uint32_t>, uint32_t>> ranges;
+    static uint32_t frame = 0;
+    static const bool on = [] {
+        const char *e = getenv("GTARUN_WATCH");
+        if (!e)
+            return false;
+        std::string s = e;
+        size_t colon = s.find(':');
+        if (colon == std::string::npos || !(out = std::fopen(s.substr(0, colon).c_str(), "w")))
+            return false;
+        for (size_t p = colon + 1; p < s.size();) {
+            size_t end = s.find(',', p);
+            std::string r = s.substr(p, end - p);
+            size_t c = r.find(':');
+            if (c != std::string::npos) {
+                std::vector<uint32_t> path;
+                for (size_t q = 0; q < c;) {
+                    size_t at = std::min(r.find('@', q), c);
+                    path.push_back(uint32_t(std::stoul(r.substr(q, at - q), nullptr, 16)));
+                    q = at + 1;
+                }
+                ranges.push_back({path, uint32_t(std::stoul(r.substr(c + 1), nullptr, 16))});
+            }
+            p = end == std::string::npos ? s.size() : end + 1;
+        }
+        return true;
+    }();
+    if (!on)
+        return;
+    std::fprintf(out, "%u", frame++);
+    for (auto &[path, len] : ranges) {
+        uint32_t addr = path[0];
+        for (size_t i = 1; i < path.size() && addr; i++)
+            addr = rd32(addr) ? rd32(addr) + path[i] : 0;
+        std::fprintf(out, " %08x:", addr);
+        if (!addr)
+            std::fputc('-', out);
+        for (uint32_t i = 0; addr && i < len; i++)
+            std::fprintf(out, "%02x", ptr(addr)[i]);
+    }
+    std::fputc('\n', out);
+    std::fflush(out);
+}
+
 // Average FPS and the slowest frame of each second, in the window title (and on stderr with GTARUN_FPS).
 void count_frame() {
     using clock = std::chrono::steady_clock;
@@ -559,6 +608,7 @@ void count_frame() {
 W32(Dev_Present) {
     count_frame();
     screenshot(D(a[0]));
+    watch_memory();
     const RECT *dst = P<RECT>(a[2]);
     int32_t r[4];
     RECT box;
@@ -796,7 +846,9 @@ W32(D3_GetAdapterCount) { return D3(a[0])->GetAdapterCount(); }
 W32(D3_GetAdapterIdentifier) {
     return D3(a[0])->GetAdapterIdentifier(a[1], a[2], P<D3DADAPTER_IDENTIFIER9>(a[3]));
 }
-// The display's own modes plus the classic resolutions that fit on it, since all of them run windowed.
+// The classic resolutions plus the display's own mode, since all of them run windowed. The list must not depend
+// on the current display: gta_sa.set stores the chosen mode as an index into it, and if a smaller display shrinks
+// the list, the saved index is out of range, RwEngineSetVideoMode fails and WinMain silently exits with 0.
 std::vector<D3DDISPLAYMODE> modes(IDirect3D9 *d, uint32_t adapter, D3DFORMAT fmt) {
     std::vector<D3DDISPLAYMODE> out;
     if (!d->GetAdapterModeCount(adapter, fmt))
@@ -808,8 +860,7 @@ std::vector<D3DDISPLAYMODE> modes(IDirect3D9 *d, uint32_t adapter, D3DFORMAT fmt
                                         {1600, 900},  {1600, 1200}, {1680, 1050}, {1920, 1080}, {1920, 1200},
                                         {2560, 1440}, {2560, 1600}};
     for (auto &s : sizes)
-        if (s[0] <= desk.Width && s[1] <= desk.Height)
-            out.push_back({s[0], s[1], 60, fmt});
+        out.push_back({s[0], s[1], 60, fmt});
     bool has_desk = false;
     for (auto &m : out)
         has_desk |= m.Width == desk.Width && m.Height == desk.Height;
@@ -852,6 +903,10 @@ W32(D3_CreateDevice) {
     IDirect3DDevice9 *d = nullptr;
     HRESULT hr = D3(a[0])->CreateDevice(a[1], D3DDEVTYPE(a[2]), HWND(sdl_window(a[3])), a[4], &p, &d);
     pp_out(a[5], p);
+    // As on Windows: without D3DCREATE_FPU_PRESERVE the caller's x87 gets single precision, round to nearest
+    // and all exceptions masked. DXVK only does this natively on x86.
+    if (SUCCEEDED(hr) && !(a[4] & D3DCREATE_FPU_PRESERVE))
+        c.fpu_cw = uint16_t((c.fpu_cw & 0xF0C0) | 0x003F);
     log("d3d9: CreateDevice %ux%u fmt=%u windowed=%d -> %08x", p.BackBufferWidth, p.BackBufferHeight,
         uint32_t(p.BackBufferFormat), int(p.Windowed), uint32_t(hr));
     return put_obj(a[6], hr, d, K_DEVICE);

@@ -14,10 +14,13 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <mutex>
@@ -110,6 +113,7 @@ struct KSnapshot : KObject {
 struct KMapping : KObject {
     std::shared_ptr<KFile> file;
     uint32_t size = 0;
+    uint32_t memory = 0; // pagefile-backed: one block that every view shares
     const char *type() const override { return "mapping"; }
 };
 
@@ -126,8 +130,16 @@ uint32_t errno_to_win(int e) {
     }
 }
 
+// The NUL device, which Mod Loader opens to feed the game's directory reader its own entries.
+bool is_nul_device(const std::string &win) {
+    size_t slash = win.find_last_of("\\/");
+    std::string name = win.substr(slash == std::string::npos ? 0 : slash + 1);
+    return name.size() == 3 && std::toupper(name[0]) == 'N' && std::toupper(name[1]) == 'U' &&
+           std::toupper(name[2]) == 'L';
+}
+
 uint32_t create_file(const std::string &win, uint32_t access, uint32_t disp) {
-    std::string host = vfs_host(win);
+    std::string host = is_nul_device(win) ? "/dev/null" : vfs_host(win);
     int flags = (access & 0x40000000) ? ((access & 0x80000000) ? O_RDWR : O_WRONLY) : O_RDONLY;
     struct stat st;
     bool exists = stat(host.c_str(), &st) == 0;
@@ -168,6 +180,7 @@ void signal_event(uint32_t h) {
 
 W32(CreateFileA) { return create_file(cstr(a[0]), a[1], a[4]); }
 W32(CreateFileW) { return create_file(get_wstr(a[0]), a[1], a[4]); }
+W32(CreateFile2) { return create_file(get_wstr(a[0]), a[1], a[3]); }
 
 W32(ReadFile) {
     auto f = file(a[0]);
@@ -339,6 +352,25 @@ uint32_t create_directory(const std::string &name) {
 W32(CreateDirectoryA) { return create_directory(cstr(a[0])); }
 W32(CreateDirectoryW) { return create_directory(get_wstr(a[0])); }
 
+W32(RemoveDirectoryA) {
+    if (rmdir(vfs_host(cstr(a[0])).c_str()) != 0) {
+        set_last_error(errno_to_win(errno));
+        return 0;
+    }
+    return 1;
+}
+
+W32(CopyFileA) {
+    std::error_code ec;
+    auto opt = a[2] ? std::filesystem::copy_options::none : std::filesystem::copy_options::overwrite_existing;
+    std::filesystem::copy_file(vfs_host(cstr(a[0])), vfs_host(cstr(a[1])), opt, ec);
+    if (ec) {
+        set_last_error(errno_to_win(ec.value()));
+        return 0;
+    }
+    return 1;
+}
+
 uint64_t file_time(time_t t) { return uint64_t(t) * 10000000ull + 116444736000000000ull; }
 
 // Fills WIN32_FILE_ATTRIBUTE_DATA when data is non-zero. Returns the attributes, or INVALID_FILE_ATTRIBUTES.
@@ -445,6 +477,15 @@ W32(GetFullPathNameA) {
 }
 
 W32(GetCurrentDirectoryA) { return put_str(a[1], a[0], vfs_cwd()); }
+W32(GetCurrentDirectoryW) { return put_wstr(a[1], a[0], vfs_cwd()); }
+W32(SetCurrentDirectoryW) { return ok(vfs_chdir(get_wstr(a[0]))); }
+W32(GetFullPathNameW) {
+    std::string full = vfs_full(get_wstr(a[0]));
+    uint32_t r = put_wstr(a[2], a[1], full);
+    if (r < a[1] && a[3])
+        wr32(a[3], a[2] + 2 * uint32_t(full.find_last_of('\\') + 1));
+    return r;
+}
 W32(SetCurrentDirectoryA) {
     log("SetCurrentDirectory %s", cstr(a[0]));
     return ok(vfs_chdir(cstr(a[0])));
@@ -484,7 +525,30 @@ W32(GetLogicalDriveStringsA) {
 
 W32(GetSystemDirectoryA) { return put_str(a[0], a[1], "C:\\WINDOWS\\system32"); }
 
+// Named pagefile-backed mappings live for the whole process.
+std::mutex g_mappings_m;
+std::map<std::string, std::shared_ptr<KMapping>> g_mappings;
+
 W32(CreateFileMappingA) {
+    std::string name = a[5] ? cstr(a[5]) : "";
+    if (a[0] == kInvalidHandle) {
+        std::lock_guard<std::mutex> l(g_mappings_m);
+        if (auto it = g_mappings.find(name); !name.empty() && it != g_mappings.end()) {
+            set_last_error(ERROR_ALREADY_EXISTS);
+            return handle_new(it->second);
+        }
+        auto m = std::make_shared<KMapping>();
+        m->size = a[4];
+        m->memory = vm_alloc(0, m->size, true, P_R | P_W, "mapping");
+        if (!m->memory) {
+            set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return 0;
+        }
+        if (!name.empty())
+            g_mappings[name] = m;
+        set_last_error(0);
+        return handle_new(m);
+    }
     auto f = file(a[0]);
     if (!f)
         return 0;
@@ -496,18 +560,40 @@ W32(CreateFileMappingA) {
     return handle_new(m);
 }
 
+// Change notifications stay pending forever: mods are picked up on the next launch, not live.
+W32(ReadDirectoryChangesW) { return 1; }
+W32(CancelIo) { return 1; }
+
+W32(OpenFileMappingA) {
+    std::lock_guard<std::mutex> l(g_mappings_m);
+    auto it = g_mappings.find(cstr(a[2]));
+    if (it == g_mappings.end()) {
+        set_last_error(ERROR_FILE_NOT_FOUND);
+        return 0;
+    }
+    return handle_new(it->second);
+}
+
 W32(MapViewOfFile) {
     auto m = handle_as<KMapping>(a[0]);
     if (!m)
         return 0;
-    uint32_t off = a[2], n = a[3] ? a[3] : m->size - off;
+    uint32_t off = a[2];
+    if (m->memory)
+        return m->memory + off;
+    uint32_t n = a[3] ? a[3] : m->size - off;
     uint32_t p = vm_alloc(0, n, true, P_R | P_W, "view");
     if (p)
         pread(m->file->fd, ptr(p), n, off);
     return p;
 }
 
-W32(UnmapViewOfFile) { return ok(vm_free(a[0])); }
+W32(UnmapViewOfFile) {
+    const Region *r = vm_query(a[0]);
+    if (r && r->tag == "mapping")
+        return 1; // the shared block outlives its views
+    return ok(vm_free(a[0]));
+}
 
 // --- memory ----------------------------------------------------------------------------------------
 
@@ -563,6 +649,14 @@ W32(IsBadPtr) { return ok(a[0] < kGranule || !vm_query(a[0])); }
 
 W32(GetProcessHeap) { return 0x00130000; }
 W32(IsDebuggerPresent) { return 0; }
+// DLL lookup ignores the extra directory; plugins use it for optional DLLs.
+W32(SetDllDirectoryA) { return 1; }
+// No frames captured; callers treat that as an empty trace.
+W32(RtlCaptureStackBackTrace) {
+    if (a[3])
+        wr32(a[3], 0);
+    return 0;
+}
 
 W32(HeapCreate) {
     static std::atomic<uint32_t> next{0x00140000};
@@ -607,6 +701,37 @@ W32(GetCommandLineA) { return g_cmdline; }
 W32(GetCommandLineW) { return g_cmdline_w; }
 W32(GetEnvironmentStrings) { return g_env_a; }
 W32(GetEnvironmentStringsW) { return g_env_w; }
+// Looks the name up in the guest environment block.
+const char *env_lookup(const std::string &name) {
+    std::string want = lower(name) + "=";
+    for (const char *e = cstr(g_env_a); *e; e += std::strlen(e) + 1)
+        if (lower(std::string(e).substr(0, want.size())) == want)
+            return e + want.size();
+    return nullptr;
+}
+W32(GetEnvironmentVariableA) {
+    if (const char *v = env_lookup(cstr(a[0])))
+        return put_str(a[1], a[2], v);
+    set_last_error(203); // ERROR_ENVVAR_NOT_FOUND
+    return 0;
+}
+// Unknown %NAME% references stay as written. Returns the size including the terminator.
+W32(ExpandEnvironmentStringsA) {
+    std::string in = cstr(a[0]), out;
+    for (size_t i = 0; i < in.size(); i++) {
+        size_t end = in[i] == '%' ? in.find('%', i + 1) : std::string::npos;
+        const char *v = end != std::string::npos ? env_lookup(in.substr(i + 1, end - i - 1)) : nullptr;
+        if (v) {
+            out += v;
+            i = end;
+        } else {
+            out += in[i];
+        }
+    }
+    if (out.size() + 1 <= a[2])
+        put_str(a[1], a[2], out);
+    return uint32_t(out.size() + 1);
+}
 W32(FreeEnvironmentStrings) { return 1; }
 W32(SetEnvironmentVariableA) { return 1; }
 
@@ -627,8 +752,10 @@ std::vector<std::pair<std::string, IniSection>> read_ini(std::string file) {
         file = "C:\\WINDOWS\\" + file;
     std::vector<std::pair<std::string, IniSection>> ini;
     FILE *f = std::fopen(vfs_host(vfs_full(file)).c_str(), "rb");
-    if (!f)
+    if (!f) {
+        log("ini %s -> %s (missing)", file.c_str(), vfs_host(vfs_full(file)).c_str());
         return ini;
+    }
     char line[4096];
     while (std::fgets(line, sizeof(line), f)) {
         std::string l = trim(line);
@@ -665,7 +792,8 @@ const std::string *ini_value(const std::vector<std::pair<std::string, IniSection
 
 uint32_t profile_int(uint32_t app, uint32_t key, uint32_t def, uint32_t file, bool wide) {
     auto str = [&](uint32_t p) { return wide ? get_wstr(p) : std::string(cstr(p)); };
-    const std::string *v = ini_value(read_ini(str(file)), str(app), str(key));
+    auto ini = read_ini(str(file));
+    const std::string *v = ini_value(ini, str(app), str(key));
     return v ? uint32_t(std::strtol(v->c_str(), nullptr, 10)) : def;
 }
 
@@ -734,6 +862,12 @@ uint32_t profile_section(const uint32_t *a, bool wide) {
 }
 
 W32(GetPrivateProfileSectionA) { return profile_section(a, false); }
+W32(GetPrivateProfileSectionNamesA) {
+    std::vector<std::string> list;
+    for (auto &[n, sec] : read_ini(cstr(a[2])))
+        list.push_back(n);
+    return put_multi(a[0], a[1], list, false);
+}
 W32(GetPrivateProfileSectionW) { return profile_section(a, true); }
 
 W32(GetStartupInfoA) {
@@ -838,6 +972,11 @@ uint32_t module_next(uint32_t h, uint32_t e, bool wide, bool first) {
     return 1;
 }
 
+// Snapshots never list threads.
+W32(Thread32First) {
+    set_last_error(ERROR_NO_MORE_FILES);
+    return 0;
+}
 W32(Module32First) { return module_next(a[0], a[1], false, true); }
 W32(Module32Next) { return module_next(a[0], a[1], false, false); }
 W32(Module32FirstW) { return module_next(a[0], a[1], true, true); }
@@ -850,6 +989,18 @@ W32(K32EnumProcessModules) {
         wr32(a[1] + 4 * i, mods[i]->base);
     if (a[3])
         wr32(a[3], uint32_t(4 * mods.size()));
+    return 1;
+}
+// MODULEINFO: base, image size, entry point.
+W32(K32GetModuleInformation) {
+    Module *m = module_at(a[1]);
+    if (!m || m->base != a[1] || a[3] < 12) {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    wr32(a[2], m->base);
+    wr32(a[2] + 4, m->size);
+    wr32(a[2] + 8, m->entry);
     return 1;
 }
 W32(GetModuleHandleW) { return module_handle(a[0], true); }
@@ -878,6 +1029,13 @@ uint32_t module_file_name(uint32_t h, uint32_t out, uint32_t n, bool wide) {
     if (!m)
         return 0;
     std::string p = std::string(kGameDirWin) + "\\" + m->name;
+    // Plugins such as GInput find their ini next to the module, so DLLs below the game directory (scripts\)
+    // report their real location.
+    std::string root = vfs_host(kGameDirWin) + "/";
+    if (m->path.compare(0, root.size(), root) == 0) {
+        p = std::string(kGameDirWin) + "\\" + m->path.substr(root.size());
+        std::replace(p.begin(), p.end(), '/', '\\');
+    }
     if (m == module_at(g_exe_base))
         p = std::string(kGameDirWin) + "\\gta_sa.exe";
     if (p.size() + 1 > n) { // truncate like Windows
@@ -901,6 +1059,10 @@ uint32_t load_library_named(const std::string &name) {
         m = load_library_at(host);
     else
         m = load_library(name);
+    // Windows also searches the current directory, which ASI loaders rely on for scripts\.
+    if (!m && name.find_first_of("\\/") == std::string::npos &&
+        stat((host = vfs_host(vfs_full(name))).c_str(), &st) == 0 && S_ISREG(st.st_mode))
+        m = load_library_at(host);
     log("LoadLibrary %s -> %08x", name.c_str(), m ? m->base : 0);
     if (!m) {
         set_last_error(126);
@@ -1025,6 +1187,11 @@ W32(TerminateThread) {
     return 1;
 }
 
+W32(SwitchToThread) {
+    std::this_thread::yield();
+    return 1;
+}
+
 W32(Sleep) {
     if (a[0] == 0)
         std::this_thread::yield();
@@ -1053,6 +1220,13 @@ W32(WaitForSingleObject) {
     return 0;
 }
 
+W32(WaitForMultipleObjects) {
+    std::vector<std::shared_ptr<KObject>> objs;
+    for (uint32_t i = 0; i < a[0]; i++)
+        objs.push_back(handle_get(rd32(a[1] + 4 * i)));
+    return wait_objects(objs, a[2], a[3]);
+}
+
 W32(CreateEventA) {
     auto e = std::make_shared<KEvent>();
     e->manual = a[1];
@@ -1073,6 +1247,96 @@ W32(ResetEvent) {
         return 0;
     signal_with([&] { e->state = false; });
     return 1;
+}
+
+// Waitable timers are events that a host thread sets at the due time; a newer SetWaitableTimer or
+// CancelWaitableTimer retires the previous thread through the generation count.
+struct KTimer : KEvent {
+    std::atomic<uint32_t> gen{0};
+};
+W32(CreateWaitableTimerW) {
+    auto t = std::make_shared<KTimer>();
+    t->manual = a[1];
+    set_last_error(0);
+    return handle_new(t);
+}
+W32(SetWaitableTimer) {
+    auto t = handle_as<KTimer>(a[0]);
+    if (!t)
+        return 0;
+    int64_t due = int64_t(uint64_t(rd32(a[1])) | uint64_t(rd32(a[1] + 4)) << 32);
+    if (due >= 0) { // absolute FILETIME
+        timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        int64_t now = int64_t(ts.tv_sec) * 10000000 + ts.tv_nsec / 100 + 116444736000000000ll;
+        due = std::min<int64_t>(now - due, 0);
+    }
+    auto first = std::chrono::microseconds(-due / 10);
+    auto period = std::chrono::milliseconds(a[2]);
+    uint32_t gen = ++t->gen;
+    signal_with([&] { t->state = false; });
+    std::thread([t, gen, first, period] {
+        auto at = std::chrono::steady_clock::now() + first;
+        for (;;) {
+            std::this_thread::sleep_until(at);
+            if (t->gen != gen)
+                return;
+            signal_with([&] { t->state = true; });
+            if (period.count() == 0)
+                return;
+            at += period;
+        }
+    }).detach();
+    return 1;
+}
+W32(CancelWaitableTimer) {
+    auto t = handle_as<KTimer>(a[0]);
+    if (!t)
+        return 0;
+    ++t->gen;
+    return 1;
+}
+
+// INIT_ONCE word: 0 untouched, 1 while the first caller initializes, otherwise the context with bit 1 set.
+W32(InitOnceBeginInitialize) {
+    auto &w = *reinterpret_cast<std::atomic<uint32_t> *>(ptr(a[0]));
+    for (;;) {
+        uint32_t v = w.load(std::memory_order_acquire);
+        if (v & 2) {
+            wr32(a[2], 0);
+            if (a[3])
+                wr32(a[3], v & ~3u);
+            return 1;
+        }
+        if (a[1] & 1) { // INIT_ONCE_CHECK_ONLY
+            set_last_error(ERROR_GEN_FAILURE);
+            return 0;
+        }
+        if (v == 0 && w.compare_exchange_strong(v, 1)) {
+            wr32(a[2], 1);
+            return 1;
+        }
+        std::this_thread::yield();
+    }
+}
+W32(InitOnceComplete) {
+    auto &w = *reinterpret_cast<std::atomic<uint32_t> *>(ptr(a[0]));
+    w.store(a[1] & 4 ? 0 : (a[2] & ~3u) | 2, std::memory_order_release); // INIT_ONCE_INIT_FAILED
+    return 1;
+}
+
+// Vectored handlers are accepted but never called; guest faults stop the process.
+W32(AddVectoredExceptionHandler) { return a[1]; }
+W32(RemoveVectoredExceptionHandler) { return 1; }
+W32(CreateActCtxW) {
+    set_last_error(ERROR_NOT_SUPPORTED);
+    return kInvalidHandle;
+}
+W32(ReleaseActCtx) { return 0; }
+W32(FormatMessageA) { return 0; }
+W32(GetFileInformationByHandleEx) {
+    set_last_error(ERROR_NOT_SUPPORTED);
+    return 0;
 }
 
 W32(CreateSemaphoreA) {
@@ -1159,6 +1423,12 @@ W32(LeaveCriticalSection) {
 
 W32(InterlockedIncrement) { return __atomic_add_fetch(reinterpret_cast<uint32_t *>(ptr(a[0])), 1, __ATOMIC_SEQ_CST); }
 W32(InterlockedDecrement) { return __atomic_sub_fetch(reinterpret_cast<uint32_t *>(ptr(a[0])), 1, __ATOMIC_SEQ_CST); }
+W32(InterlockedCompareExchange) {
+    uint32_t expected = a[2];
+    __atomic_compare_exchange_n(reinterpret_cast<uint32_t *>(ptr(a[0])), &expected, a[1], false, __ATOMIC_SEQ_CST,
+                                __ATOMIC_SEQ_CST);
+    return expected;
+}
 W32(InterlockedExchange) {
     return __atomic_exchange_n(reinterpret_cast<uint32_t *>(ptr(a[0])), a[1], __ATOMIC_SEQ_CST);
 }
@@ -1171,6 +1441,17 @@ W32(InitializeSListHead) {
 }
 W32(InterlockedFlushSList) {
     return uint32_t(__atomic_exchange_n(reinterpret_cast<uint64_t *>(ptr(a[0])), 0, __ATOMIC_SEQ_CST));
+}
+
+W32(InterlockedPushEntrySList) {
+    auto &h = *reinterpret_cast<std::atomic<uint64_t> *>(ptr(a[0]));
+    uint64_t old = h.load();
+    uint64_t next;
+    do {
+        wr32(a[1], uint32_t(old));
+        next = a[1] | (((old >> 32) + 0x10001) & 0xFFFFFFFF) << 32; // depth and sequence both + 1
+    } while (!h.compare_exchange_weak(old, next));
+    return uint32_t(old);
 }
 
 // Slim reader/writer locks in their guest word: bit 0 is the writer, readers count in steps of 2.
@@ -1202,6 +1483,56 @@ W32(ReleaseSRWLockExclusive) {
 W32(ReleaseSRWLockShared) {
     srw(a[0]).fetch_sub(2, std::memory_order_release);
     return 0;
+}
+
+// Condition variables: the guest word counts wakes and sleepers wait for it to change. A wake wakes every
+// sleeper, which the API allows (spurious wakeups).
+std::mutex g_cv_m;
+std::condition_variable g_cv;
+
+W32(InitializeConditionVariable) {
+    wr32(a[0], 0);
+    return 0;
+}
+
+W32(WakeConditionVariable) {
+    {
+        std::lock_guard<std::mutex> l(g_cv_m);
+        wr32(a[0], rd32(a[0]) + 1);
+    }
+    g_cv.notify_all();
+    return 0;
+}
+
+// Releases the lock, waits for a wake on cv or the timeout, and takes the lock again.
+template <class R, class A> uint32_t sleep_cv(uint32_t cv, uint32_t timeout, R release, A acquire) {
+    std::unique_lock<std::mutex> l(g_cv_m);
+    uint32_t seq = rd32(cv);
+    release();
+    auto woken = [&] { return rd32(cv) != seq; };
+    bool ok = true;
+    if (timeout == kInfinite)
+        g_cv.wait(l, woken);
+    else
+        ok = g_cv.wait_for(l, std::chrono::milliseconds(timeout), woken);
+    l.unlock();
+    acquire();
+    if (!ok)
+        set_last_error(ERROR_TIMEOUT);
+    return ok;
+}
+
+W32(SleepConditionVariableCS) {
+    uint32_t lock[1] = {a[1]};
+    return sleep_cv(a[0], a[2], [&] { LeaveCriticalSection(c, lock); }, [&] { EnterCriticalSection(c, lock); });
+}
+
+W32(SleepConditionVariableSRW) {
+    uint32_t lock[1] = {a[1]};
+    bool shared = a[3] & 1; // CONDITION_VARIABLE_LOCKMODE_SHARED
+    return sleep_cv(
+        a[0], a[2], [&] { shared ? ReleaseSRWLockShared(c, lock) : ReleaseSRWLockExclusive(c, lock); },
+        [&] { shared ? AcquireSRWLockShared(c, lock) : AcquireSRWLockExclusive(c, lock); });
 }
 
 // TLS slots live in the TEB like on Windows, so fs:-relative reads by guest code also work.
@@ -1268,6 +1599,26 @@ void put_systemtime(uint32_t p, const std::tm &t, int ms) {
         wr16(p + 2 * i, uint16_t(v[i]));
 }
 
+// lpnSize is in: buffer chars, out: chars written without the terminator.
+W32(GetComputerNameA) {
+    std::string name = "GTARUN";
+    if (rd32(a[1]) <= name.size()) {
+        wr32(a[1], uint32_t(name.size() + 1));
+        set_last_error(111); // ERROR_BUFFER_OVERFLOW
+        return 0;
+    }
+    put_str(a[0], rd32(a[1]), name);
+    wr32(a[1], uint32_t(name.size()));
+    return 1;
+}
+W32(GetSystemTime) {
+    timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    std::tm t;
+    gmtime_r(&ts.tv_sec, &t);
+    put_systemtime(a[0], t, int(ts.tv_nsec / 1000000));
+    return 0;
+}
 W32(GetLocalTime) {
     timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
@@ -1643,31 +1994,31 @@ const HleDef kDefs[] = {
     D(CreateFileA, 7), D(CreateFileW, 7), D(ReadFile, 5), D(WriteFile, 5), D(GetOverlappedResult, 4),
     D(SetFilePointer, 4), D(GetFileSize, 2), D(GetFileType, 1), D(FlushFileBuffers, 1), D(SetEndOfFile, 1),
     D(CloseHandle, 1), D(GetStdHandle, 1), D(SetStdHandle, 2), D(SetHandleCount, 1), D(DeleteFileA, 1),
-    D(CreateDirectoryA, 2), D(GetFileAttributesA, 1), D(FindFirstFileA, 2), D(FindNextFileA, 2), D(FindClose, 1),
-    D(GetFullPathNameA, 4), D(GetCurrentDirectoryA, 2), D(SetCurrentDirectoryA, 1), D(GetDiskFreeSpaceA, 5),
+    D(CreateDirectoryA, 2), D(RemoveDirectoryA, 1), D(CopyFileA, 3), D(GetFileAttributesA, 1), D(FindFirstFileA, 2), D(FindNextFileA, 2), D(FindClose, 1),
+    D(GetFullPathNameA, 4), D(GetCurrentDirectoryA, 2), D(SetCurrentDirectoryA, 1), D(GetCurrentDirectoryW, 2), D(SetCurrentDirectoryW, 1), D(GetFullPathNameW, 4), D(GetDiskFreeSpaceA, 5),
     D(GetVolumeInformationA, 8), D(GetDriveTypeA, 1), D(GetLogicalDriveStringsA, 2), D(GetSystemDirectoryA, 2),
-    D(CreateFileMappingA, 6), D(MapViewOfFile, 5), D(UnmapViewOfFile, 1),
+    D(CreateFileMappingA, 6), D(OpenFileMappingA, 3), D(ReadDirectoryChangesW, 8), D(CancelIo, 1), D(MapViewOfFile, 5), D(UnmapViewOfFile, 1),
     D(SetFilePointerEx, 5), D(GetFileSizeEx, 2), D(DeleteFileW, 1), D(CreateDirectoryW, 2),
     D(GetFileAttributesW, 1), D(GetFileAttributesExA, 3), D(GetFileAttributesExW, 3), D(FindFirstFileW, 2),
     D(FindFirstFileExA, 6), D(FindFirstFileExW, 6), D(FindNextFileW, 2), D(AreFileApisANSI, 0),
 
     D(VirtualAlloc, 4), D(VirtualFree, 3), D(VirtualProtect, 4), D(VirtualQuery, 3),
     DA("IsBadReadPtr", IsBadPtr, 2), DA("IsBadWritePtr", IsBadPtr, 2), DA("IsBadCodePtr", IsBadPtr, 1),
-    D(GetProcessHeap, 0), D(IsDebuggerPresent, 0), D(HeapCreate, 3), D(HeapDestroy, 1), D(HeapAlloc, 3), D(HeapReAlloc, 4), D(HeapFree, 3), D(HeapSize, 3),
+    D(GetProcessHeap, 0), D(IsDebuggerPresent, 0), D(SetDllDirectoryA, 1), {"kernel32.dll", "SetDllDirectoryW", SetDllDirectoryA, 1}, D(CreateWaitableTimerW, 3), D(SetWaitableTimer, 6), D(CancelWaitableTimer, 1), D(InitOnceBeginInitialize, 4), D(InitOnceComplete, 3), D(AddVectoredExceptionHandler, 2), D(RemoveVectoredExceptionHandler, 1), D(CreateActCtxW, 1), D(ReleaseActCtx, 1), D(FormatMessageA, 7), D(GetFileInformationByHandleEx, 4), D(CreateFile2, 5), D(RtlCaptureStackBackTrace, 4), D(HeapCreate, 3), D(HeapDestroy, 1), D(HeapAlloc, 3), D(HeapReAlloc, 4), D(HeapFree, 3), D(HeapSize, 3),
     D(LocalAlloc, 2), D(LocalFree, 1), D(GlobalMemoryStatus, 1),
 
     D(GetCommandLineA, 0), DA("GetEnvironmentStrings", GetEnvironmentStrings, 0),
-    DA("GetEnvironmentStringsA", GetEnvironmentStrings, 0), D(GetEnvironmentStringsW, 0),
+    DA("GetEnvironmentStringsA", GetEnvironmentStrings, 0), D(GetEnvironmentStringsW, 0), D(GetEnvironmentVariableA, 3), D(ExpandEnvironmentStringsA, 3),
     DA("FreeEnvironmentStringsA", FreeEnvironmentStrings, 1), DA("FreeEnvironmentStringsW", FreeEnvironmentStrings, 1),
     D(SetEnvironmentVariableA, 2), D(GetStartupInfoA, 1), D(GetVersionExA, 1), D(GetVersion, 0), D(GetSystemInfo, 1),
     D(IsProcessorFeaturePresent, 1), D(GetModuleHandleA, 1), D(GetModuleHandleW, 1), D(GetModuleFileNameA, 3),
     D(GetModuleFileNameW, 3), D(LoadLibraryA, 1), D(LoadLibraryW, 1), D(EncodePointer, 1),
     DA("DecodePointer", EncodePointer, 1), DA("GetStartupInfoW", GetStartupInfoA, 1), D(GetCommandLineW, 0),
     D(GetModuleHandleExA, 3), D(CreateToolhelp32Snapshot, 2), D(Module32First, 2), D(Module32Next, 2),
-    D(Module32FirstW, 2), D(Module32NextW, 2), D(K32EnumProcessModules, 4), D(GetModuleHandleExW, 3), D(LoadLibraryExA, 3), D(LoadLibraryExW, 3),
+    D(Thread32First, 2), DA("Thread32Next", Thread32First, 2), D(Module32FirstW, 2), D(Module32NextW, 2), D(K32EnumProcessModules, 4), D(K32GetModuleInformation, 4), D(GetModuleHandleExW, 3), D(LoadLibraryExA, 3), D(LoadLibraryExW, 3),
     D(FlushInstructionCache, 3), D(GetConsoleMode, 2), D(GetConsoleCP, 0), DA("GetConsoleOutputCP", GetConsoleCP, 0),
     D(GetPrivateProfileIntA, 4), D(GetPrivateProfileIntW, 4), D(GetPrivateProfileStringA, 6),
-    D(GetPrivateProfileStringW, 6), D(GetPrivateProfileSectionA, 4), D(GetPrivateProfileSectionW, 4),
+    D(GetPrivateProfileStringW, 6), D(GetPrivateProfileSectionA, 4), D(GetPrivateProfileSectionW, 4), D(GetPrivateProfileSectionNamesA, 3),
     D(FreeLibrary, 1), D(GetProcAddress, 2), D(GetCurrentProcess, 0), D(GetCurrentProcessId, 0),
     D(GetCurrentThread, 0), D(GetCurrentThreadId, 0), D(ExitProcess, 1), D(TerminateProcess, 2),
     D(FatalAppExitA, 2), D(SetErrorMode, 1), D(SetConsoleCtrlHandler, 2), D(OutputDebugStringA, 1),
@@ -1675,20 +2026,24 @@ const HleDef kDefs[] = {
     D(GetLastError, 0), D(SetLastError, 1),
 
     D(CreateThread, 6), D(ResumeThread, 1), D(SuspendThread, 1), D(SetThreadPriority, 2), D(GetThreadPriority, 1),
-    D(TerminateThread, 2), D(Sleep, 1), D(WaitForSingleObject, 2), DA("WaitForSingleObjectEx", WaitForSingleObject, 3),
+    D(TerminateThread, 2), D(Sleep, 1), D(SwitchToThread, 0), D(WaitForSingleObject, 2), D(WaitForMultipleObjects, 4),
+    DA("WaitForMultipleObjectsEx", WaitForMultipleObjects, 5), DA("WaitForSingleObjectEx", WaitForSingleObject, 3),
     D(CreateEventA, 4), D(SetEvent, 1), D(ResetEvent, 1), D(CreateSemaphoreA, 4), D(ReleaseSemaphore, 3),
     D(CreateMutexA, 3), D(ReleaseMutex, 1), D(InitializeCriticalSection, 1), D(InitializeCriticalSectionAndSpinCount, 2), D(DeleteCriticalSection, 1),
     D(EnterCriticalSection, 1), D(LeaveCriticalSection, 1), D(InterlockedIncrement, 1),
-    D(InterlockedDecrement, 1), D(InterlockedExchange, 2), D(TlsAlloc, 0), D(TlsFree, 1), D(TlsGetValue, 1),
+    D(InterlockedDecrement, 1), D(InterlockedExchange, 2), D(InterlockedCompareExchange, 3), D(TlsAlloc, 0), D(TlsFree, 1), D(TlsGetValue, 1),
     D(TlsSetValue, 2),
     DA("FlsAlloc", TlsAlloc, 1), DA("FlsFree", TlsFree, 1), DA("FlsGetValue", TlsGetValue, 1),
     DA("FlsSetValue", TlsSetValue, 2), DA("InitializeCriticalSectionEx", InitializeCriticalSectionAndSpinCount, 3),
     DA("CreateEventW", CreateEventA, 4), DA("CreateSemaphoreW", CreateSemaphoreA, 4),
     DA("CreateMutexW", CreateMutexA, 3), D(InitializeSListHead, 1), D(InterlockedFlushSList, 1),
+    D(InterlockedPushEntrySList, 2),
     D(AcquireSRWLockExclusive, 1), D(AcquireSRWLockShared, 1), D(TryAcquireSRWLockExclusive, 1),
     D(TryAcquireSRWLockShared, 1), D(ReleaseSRWLockExclusive, 1), D(ReleaseSRWLockShared, 1),
+    D(InitializeConditionVariable, 1), D(WakeConditionVariable, 1), DA("WakeAllConditionVariable", WakeConditionVariable, 1),
+    D(SleepConditionVariableCS, 3), D(SleepConditionVariableSRW, 4),
 
-    D(GetTickCount, 0), D(QueryPerformanceFrequency, 1), D(QueryPerformanceCounter, 1), D(GetLocalTime, 1),
+    D(GetTickCount, 0), D(QueryPerformanceFrequency, 1), D(QueryPerformanceCounter, 1), D(GetLocalTime, 1), D(GetSystemTime, 1), D(GetComputerNameA, 2),
     D(GetSystemTimeAsFileTime, 1), DA("GetSystemTimePreciseAsFileTime", GetSystemTimeAsFileTime, 1),
     D(GetTickCount64, 0), D(GetTimeZoneInformation, 1), D(GetDateFormatA, 6), D(GetTimeFormatA, 6),
 
@@ -1701,6 +2056,9 @@ const HleDef kDefs[] = {
     D(WideCharToMultiByte, 8), D(lstrcpyA, 2), D(lstrcatA, 2), D(lstrlenA, 1), D(lstrcmpiA, 2),
 
     D(FindResourceA, 3), D(FindResourceW, 3), D(LoadResource, 2), D(LockResource, 1), D(SizeofResource, 2),
+
+    {"psapi.dll", "EnumProcessModules", K32EnumProcessModules, 4},
+    {"psapi.dll", "GetModuleInformation", K32GetModuleInformation, 4},
 };
 
 } // namespace

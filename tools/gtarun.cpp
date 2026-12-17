@@ -102,6 +102,7 @@ int main(int argc, char **argv) {
     w32::register_ddraw();
     w32::register_dsound();
     w32::register_dinput8();
+    w32::register_xinput();
     w32::register_d3d9();
     w32::vfs_init(dir, (fs::path(dir).parent_path() / "drive_c").string());
     set_search_dirs({dir});

@@ -3,3 +3,5 @@ mods/
 build/
 reports/
 .DS_Store
+reflections/
+tools/tehran/data/

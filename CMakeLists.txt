@@ -9,8 +9,9 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE RelWithDebInfo)
 endif()
 
+# third_party/sdl3 is SDL built with libusb, which Xbox 360 pads such as the F710 in X mode need on macOS.
 list(APPEND CMAKE_PREFIX_PATH /opt/homebrew/opt/llvm /opt/homebrew/opt/zydis /opt/homebrew/opt/zycore-c
-  /opt/homebrew/opt/sdl3)
+  ${CMAKE_SOURCE_DIR}/third_party/sdl3 /opt/homebrew/opt/sdl3)
 find_package(LLVM REQUIRED CONFIG)
 find_package(zycore REQUIRED CONFIG)
 find_package(zydis REQUIRED CONFIG)
@@ -56,6 +57,7 @@ add_library(runtime STATIC
   win32/ddraw.cpp
   win32/dsound.cpp
   win32/dinput8.cpp
+  win32/xinput.cpp
   win32/d3d9.cpp
   win32/dshow.cpp
 )
@@ -95,10 +97,14 @@ foreach(src ${GUEST_PROGS})
   get_filename_component(name ${src} NAME_WE)
   set(obj ${CMAKE_BINARY_DIR}/guest/${name}.obj)
   set(exe ${CMAKE_BINARY_DIR}/guest/${name}.exe)
+  set(arch -march=pentiumpro)
+  if(name STREQUAL "sse")
+    set(arch -march=pentium4 -mfpmath=sse)
+  endif()
   add_custom_command(
     OUTPUT ${exe}
     COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/guest
-    COMMAND ${GUEST_CLANG} -target i686-pc-windows-msvc -march=pentiumpro -O2 -fno-math-errno -ffreestanding -fno-stack-protector
+    COMMAND ${GUEST_CLANG} -target i686-pc-windows-msvc ${arch} -O2 -fno-math-errno -ffreestanding -fno-stack-protector
             -fno-builtin -c ${src} -o ${obj}
     COMMAND ${GUEST_LINK} /nologo /nodefaultlib /entry:entry /subsystem:console
             /base:0x400000 /fixed ${obj} /out:${exe}

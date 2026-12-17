@@ -9,6 +9,8 @@
 #include <cstdio>
 #include <string>
 
+union SDL_Event;
+
 namespace w32 {
 
 
@@ -23,12 +25,15 @@ enum : uint32_t {
     ERROR_INVALID_HANDLE = 6,
     ERROR_NOT_ENOUGH_MEMORY = 8,
     ERROR_NO_MORE_FILES = 18,
+    ERROR_GEN_FAILURE = 31,
     ERROR_HANDLE_EOF = 38,
+    ERROR_NOT_SUPPORTED = 50,
     ERROR_FILE_EXISTS = 80,
     ERROR_INVALID_PARAMETER = 87,
     ERROR_INSUFFICIENT_BUFFER = 122,
     ERROR_ALREADY_EXISTS = 183,
     ERROR_IO_PENDING = 997,
+    ERROR_TIMEOUT = 1460,
 };
 
 // Copies s with a terminator into a guest buffer of n bytes. Returns the length written (without the
@@ -49,6 +54,9 @@ void register_ddraw();
 void register_dsound();
 void register_dinput8();
 void register_d3d9();
+void register_xinput();
+// Opens and closes XInput pads on SDL gamepad hotplug events.
+void xinput_device_event(const ::SDL_Event &e);
 // IDirectSound8 for CoCreateInstance(CLSID_DirectSound8).
 uint32_t dsound_create();
 // CoCreateInstance for the DirectShow filter graph; REGDB_E_CLASSNOTREG for other classes.

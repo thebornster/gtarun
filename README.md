@@ -84,4 +84,4 @@ Do not open issues or pull requests that contain game files.
 
 ## Legal
 
-gtarun is an independent project. It is not affiliated with or endorsed by Rockstar Games or Take-Two Interactive, who own Grand Theft Auto: San Andreas. This repository contains no code or assets from the game. Third-party components and data sources are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+gtarun's own code is released under the [MIT License](LICENSE). gtarun is an independent project. It is not affiliated with or endorsed by Rockstar Games or Take-Two Interactive, who own Grand Theft Auto: San Andreas. This repository contains no code or assets from the game. Third-party components and data sources are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
